@@ -20,9 +20,10 @@ namespace UbxCombine {
 using namespace AscendC;
 
 // Member PUTs, DIRECT/partial returns and final per-source-token aggregation.
-template <uint32_t Group, uint32_t UbBytes, bool WholeTable, bool RemoteFirst, bool SplitLocal>
+template <uint32_t Group, uint32_t UbBytes, bool WholeTable, bool RemoteFirst, bool SplitLocal, bool PortZones = false>
 class CombineMemoryServerDedupKernel {
     static_assert(!SplitLocal || Group == 4U);
+    static_assert(!PortZones || SplitLocal);
     static_assert(UbBytes > 0 && UbBytes <= kEpServerDedupCombineMaxUbBytes && UbBytes % 32U == 0,
                   "invalid Combine UB arena size");
 
@@ -66,6 +67,10 @@ public:
         totalRows_ = uint32_t(tokens);
         const auto plan = PlanKernelRows<SplitLocal, WholeTable, UbBytes>(totalRows_, bs_, h_, topK_, recvCores_);
         tokens_ = plan.rows;
+        // The review fixture uses eight distinct destinations and exact balanced quotas.
+        if constexpr (PortZones) {
+            if (topK_ != 8U || totalRows_ != bs_ * topK_ || tokens_ != totalRows_) { Trap(); return; }
+        }
         lanes_ = plan.lanes;
         workspace_ = plan.receive;
         if (lanes_ == 0U || workspace_.inputLanes == 0U) {
@@ -300,7 +305,9 @@ private:
             const uint32_t index = (row - cacheBegin) * 3U;
             const uint32_t owner = uint32_t(cache.GetValue(index + 1U));
             const uint32_t slot = uint32_t(cache.GetValue(index + 2U));
-            if (owner >= uint32_t(args_->rankSize) || owner / Group != uint32_t(args_->rank) / Group ||
+            const uint32_t self = uint32_t(args_->rank);
+            const bool reachable = PortZones ? PortZoneReachable(self, owner) : owner / Group == self / Group;
+            if (owner >= uint32_t(args_->rankSize) || !reachable ||
                 slot >= uint64_t(args_->rankSize) * bs_ * topK_ || slot % topK_ == 0U ||
                 (!SplitLocal && !UbxTransport::SameHost(args_, owner)) || !args_->peerMems[owner]) {
                 Trap();
@@ -508,6 +515,9 @@ private:
                 const uint32_t source = uint32_t(route.GetValue(0U));
                 const uint32_t token = uint32_t(route.GetValue(1U));
                 const uint32_t topk = uint32_t(route.GetValue(2U));
+                if constexpr (PortZones) {
+                    if (!PortZoneReachable(uint32_t(args_->rank), source)) { Trap(); return; }
+                }
                 if (token >= bs_ || topk >= topK_) { Trap(); return; }
                 const uint32_t lane = sendSequence++ % activeLanes;
 
@@ -564,7 +574,7 @@ private:
         // An empty expert rank still consumes returns for its source tokens.
         // Leave the events for final aggregation without forming an expert address.
         if (tokens_ == 0U) return false;
-        ServerDedupPartial<Group, SplitLocal> partial;
+        ServerDedupPartial<Group, SplitLocal, PortZones> partial;
         partial.Init(args_, &pipe_, arena_.Get<uint8_t>()[workspace_.residentBytes],
                      expertAddr_ + uint64_t(first) * h_ * 2U,
                      tableAddr_ + uint64_t(first) * 12U, relayAddr_ + uint64_t(first) * topK_ * 8U,

@@ -431,6 +431,9 @@ void bind_low_latency(py::module_& module)
             (dtype != "bfloat16" && dtype != "float16") || b <= 0 || capacity < b) {
             throw std::invalid_argument("Invalid LL combine dtype, shape, workspace or stream");
         }
+        const bool portZones = tensors.contains("port_zone_directory");
+        if (portZones && (!session.ll_rdma() || session.world() != 16 || k != 8 || capacity <= 32))
+            throw std::invalid_argument("Port-zone review requires EP16 and K8 with a hierarchical Dispatch handle");
         const auto input_shape = tensors["input"].attr("shape").cast<Shape>();
         if (input_shape.size() != 2 || input_shape[0] < 0 || input_shape[1] != h) {
             throw std::invalid_argument("LL combine input must have shape [rows, H]");
@@ -440,8 +443,13 @@ void bind_low_latency(py::module_& module)
         if (session.ll_rdma()) {
             cores = pin_session_cores(session);
             ub_bytes = device_combine_ub_bytes();
+            const int64_t planner_rows = portZones ? int64_t(b) * k : input_shape[0];
+            if (planner_rows > input_shape[0])
+                throw std::invalid_argument("Port-zone expert storage cannot hold the balanced route");
             put_plan = ubx::v2_plan(session.world(), b, h, k, e, cores, deep_ep::kNumRanksPerHost, ub_bytes,
-                                    input_shape[0]);
+                                    planner_rows);
+            if (portZones && (!put_plan.wholeTable || int64_t(put_plan.capacityRows) != planner_rows))
+                throw std::invalid_argument("Port-zone review requires one whole balanced row tile");
         } else {
             CombineDedup::Layout plan{};
             if (!CombineDedup::BuildLayout(session.world(), b, h, k, e, plan, query_ll_core_config().active))
@@ -473,7 +481,9 @@ void bind_low_latency(py::module_& module)
         args.sendCounts = get("send_counts", {e}, "int32");
         args.expertScales = get("source_weights", {capacity, k}, "float32");
         args.tokenType = get("token_type", {c}, "int32");
-        args.relayReadIndex = get("relay_read_index", {c, k, 2}, "int32");
+        args.relayReadIndex = portZones
+            ? get("port_zone_directory", {1 + 6 * b, k, 2}, "int32")
+            : get("relay_read_index", {c, k, 2}, "int32");
         args.sourceMask = get("source_mask", {capacity}, "int32");
         args.yOut = get("output", {b, h}, dtype.c_str());
         args.tilingData = get("tiling", {sizeof(CombineDedup::EpServerDedupCombineTilingData)}, "uint8");
@@ -484,7 +494,7 @@ void bind_low_latency(py::module_& module)
             deep_ep::launch_combine_put(reinterpret_cast<void*>(stream_address), cores, session.world(), capacity,
                                         ub_bytes, h, k, e, put_plan, args.commArgs, args.expertOut,
                                         args.destinationIndex, args.sendCounts, args.expertScales, args.tokenType,
-                                        args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData);
+                                        args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData, portZones);
         } else {
             combine_server_dedup_kernel_do(reinterpret_cast<void*>(stream_address), &args);
         }

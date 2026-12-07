@@ -7,7 +7,7 @@
 #include <ubx/kernels/ep_memory_server_dedup_combine_tiling.h>
 
 template <uint32_t Group, uint32_t Hidden, uint32_t TopK, uint32_t Experts, uint32_t UbBytes, bool WholeTable,
-          bool RemoteFirst, bool LocalHierarchy>
+          bool RemoteFirst, bool LocalHierarchy, bool PortZones = false>
 __aicore__ inline void CombinePut(GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR weights,
                                   GM_ADDR types, GM_ADDR relay, GM_ADDR mask, GM_ADDR output, GM_ADDR tiling,
                                   uint32_t rowLimit)
@@ -35,7 +35,7 @@ __aicore__ inline void CombinePut(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinat
             return;
         }
     }
-    UbxCombine::CombineMemoryServerDedupKernel<Group, UbBytes, WholeTable, RemoteFirst, LocalHierarchy> kernel;
+    UbxCombine::CombineMemoryServerDedupKernel<Group, UbBytes, WholeTable, RemoteFirst, LocalHierarchy, PortZones> kernel;
     kernel.Init(comm, expert, destination, counts, weights, types, relay, mask, output,
                 td->bs, Hidden, TopK, Experts, td->dtype, magic, dedup, rowLimit);
     kernel.Process();

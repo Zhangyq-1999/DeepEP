@@ -37,6 +37,8 @@ def parser():
     result.add_argument("--clock-interval-us", type=int, default=5000)
     result.add_argument("--route", choices=["normal", "rank-hot"], default="normal",
                         help="rank-hot concentrates routes on the first K experts to exercise row tiling")
+    result.add_argument("--port-zone", choices=["reduce8", "pair-fold"],
+                        help="EP16 normal only: use a synthetic interleaved 2x8 relay directory")
     result.add_argument("--exact-rows", action="store_true",
                         help="Request exact Dispatch receive shapes, including [0,H] on empty expert ranks")
     result.add_argument(
@@ -243,6 +245,8 @@ def main(argv=None):
     world, rank, local = (int(os.environ[key]) for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"))
     if int(os.environ["LOCAL_WORLD_SIZE"]) != 16 or world not in (16, 32, 64, 128, 256):
         raise ValueError("Use the Dispatch topology: 16 participating ranks per host")
+    if args.port_zone and (world != 16 or args.topk != 8 or args.route != "normal" or args.capacity <= 32):
+        raise ValueError("--port-zone requires EP16, normal, K8 and capacity > 32")
     cases = benchmark_cases(args, world)
     if not os.environ.get("DEEPEP_SHMEM_ENDPOINT"):
         raise ValueError("Set DEEPEP_SHMEM_ENDPOINT to this job's bootstrap endpoint")
@@ -325,10 +329,15 @@ def main(argv=None):
                 if args.exact_rows and recv.shape[0] != rows:
                     raise AssertionError(f"Expected {rows} expert rows, got {recv.shape[0]}")
                 # In direct-only mode Dispatch does not write token_type.
-                if args.check_only and (world > 16 or args.capacity > 32):
+                if args.check_only and not args.port_zone and (world > 16 or args.capacity > 32):
                     check_put_destinations(entries, handle.token_type[:rows].tolist(),
                                            handle.destination_index[:rows].tolist(), rank, world,
                                            bs, args.capacity, args.topk)
+
+                if args.port_zone:
+                    from port_zone_routes import install
+                    install(handle, recv, entries, routes, args.experts, rank, args.port_zone,
+                            [(slot + 1) / 32 for slot in range(args.topk)])
 
             reference.agree_check(check_dispatch, args, rank)
             expert = reference.prepare_experts(recv, [len(rows) for rows in entries], rank, args.experts, world, dtype)
@@ -338,7 +347,7 @@ def main(argv=None):
             samples = benchmark_graph(buffer, expert, handle, expected, args, reference, rank,
                                       rank_dir / f"bs-{bs}-profile")
             correctness = dict(
-                correctness="PASS", rank=rank, world=world, bs=bs, route=args.route, route_sha256=route_hash,
+                port_zone=args.port_zone, correctness="PASS", rank=rank, world=world, bs=bs, route=args.route, route_sha256=route_hash,
                 received_rows=rows, expert_storage_rows=expert.shape[0], dtype=args.dtype, exact_rows=args.exact_rows,
             )
             (rank_dir / f"bs-{bs}-correctness.json").write_text(json.dumps(correctness) + "\n")
@@ -347,7 +356,7 @@ def main(argv=None):
             gathered = reference.host_gather(args, samples, f"combine.bs{bs}.samples")
             if rank == 0:
                 report = rank_mean_report(gathered, args.perf_tail)
-                row = dict(bs=bs, timer=args.timer, route=args.route, world=world, route_sha256=route_hash,
+                row = dict(bs=bs, timer=args.timer, route=args.route, port_zone=args.port_zone, world=world, route_sha256=route_hash,
                            **{key: value for key, value in report.items() if key != "iterations_us"})
                 (args.output / f"bs-{bs}-rank-mean.json").write_text(
                     json.dumps(dict(row, iterations_us=report["iterations_us"], samples_by_rank=gathered), indent=2))

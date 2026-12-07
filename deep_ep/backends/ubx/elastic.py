@@ -102,6 +102,9 @@ def combine(
                     "comm_args": runtime.low_latency_comm_args,
                     "tiling": cached[1],
                 }
+                directory = getattr(handle, "_ubx_port_zone_directory", None)
+                if directory is not None:
+                    tensors["port_zone_directory"] = directory
                 retained = (*tensors.values(), *biases, handle)
                 runtime.notify_inflight = retained
                 for value in (*tensors.values(), *biases):

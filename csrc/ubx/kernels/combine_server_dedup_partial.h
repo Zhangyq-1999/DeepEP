@@ -22,7 +22,12 @@ using namespace AscendC;
 // 输出地址与MTE3完成事件交给M5继续使用；退出本类不表示所有远端消费已经完成。
 // Recv-core M4 scans type/routing metadata per destination server. Its output
 // addresses and completion events remain live through the M5 handoff.
-template <uint32_t Group, bool SplitLocal = false>
+__aicore__ inline bool PortZoneReachable(uint32_t a, uint32_t b)
+{
+    return a < 16U && b < 16U && (a / 4U == b / 4U || ((a ^ b) & 2U) == 0U);
+}
+
+template <uint32_t Group, bool SplitLocal = false, bool PortZones = false>
 class ServerDedupPartial {
 public:
     __aicore__ inline void Init(const __gm__ UbxDispatch::CommArgs* args, TPipe* pipe, LocalTensor<uint8_t> scratch,
@@ -93,7 +98,22 @@ public:
         // future output slots. No payload DMA has started on this receive core.
 
         const uint32_t core = CombineReceiveCoreIndex(GetBlockIdx(), GetBlockNum(), recvCores_);
-        if constexpr (SplitLocal)
+        if constexpr (PortZones) {
+            DataCopyPad(table3Ub_, table3_, {1U, 32U, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+            Sync<HardEvent::MTE2_S>();
+            const uint32_t length = table3Ub_.GetValue(0);
+            if (length > 6U * bs_ || length > tokens_) { Trap(); return 0U; }
+            const uint32_t q = length / recvCores_, rem = length % recvCores_;
+            zoneBegin_ = core * q + (core < rem ? core : rem);
+            zoneCount_ = q + uint32_t(core < rem);
+            if (!zoneCount_) return 0U;
+            if (zoneCount_ <= kEpServerDedupCombineM4TableRows) {
+                readyTable3_ = table3Ub_;
+                DataCopyPad(readyTable3_, table3_[uint64_t(zoneBegin_ + 1U) * 16U],
+                            {1U, zoneCount_ * 64U, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+                Sync<HardEvent::MTE2_S>();
+            }
+        } else if constexpr (SplitLocal)
             planned_ =
                 plan_.PrepareTypeOrder(planScratch_, planScratchBytes_, rows_, types_, tokens_, core, recvCores_);
         else
@@ -143,6 +163,20 @@ private:
     bool deferClear_ = false;
     __aicore__ inline void LoadReadyMetadata(uint32_t task)
     {
+        if constexpr (PortZones) {
+            if (zoneCount_ <= kEpServerDedupCombineM4TableRows) {
+                table3Ub_ = readyTable3_[task * 16U];
+            } else {
+                Sync<HardEvent::S_MTE2>();
+                DataCopyPad(table3Ub_, table3_[uint64_t(1U + zoneBegin_ + task) * 16U],
+                            {1U, 64U, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+                Sync<HardEvent::MTE2_S>();
+            }
+            table2Ub_.SetValue(0, int32_t(table3Ub_.GetValue(8)));
+            table2Ub_.SetValue(1, int32_t(table3Ub_.GetValue(10)));
+            table2Ub_.SetValue(2, int32_t(table3Ub_.GetValue(6)));
+            return;
+        }
         if (readyCached_) {
             table2Ub_ = readyTable2_[task * 8U];
             table3Ub_ = readyTable3_[task * readyTable3Stride_];
@@ -173,12 +207,16 @@ private:
     __aicore__ inline uint32_t ProcessReadyTasks(uint32_t servers, uint32_t ownServer)
     {
         uint32_t owner = 0U, count = 0U;
-        if (planned_)
+        if constexpr (PortZones)
+            count = zoneCount_;
+        else if (planned_)
             count = plan_.End(SplitLocal ? 0U : servers - 1U);
         else
             for (uint32_t step = 0; step < servers; ++step)
                 count = SelectServer(CombineReturnServer<Group>(servers, ownServer, step), owner, step == 0U, count);
-        if (!SplitLocal || !planned_) IssueReadyMetadata(count);
+        if constexpr (!PortZones) {
+            if (!SplitLocal || !planned_) IssueReadyMetadata(count);
+        }
         if (readyCached_) Sync<HardEvent::MTE2_S>();
 
         for (uint32_t task = 0; task < count; ++task) {
@@ -188,6 +226,13 @@ private:
                 uint32_t(table2Ub_.GetValue(1U)) >= bs_ || uint32_t(table2Ub_.GetValue(2U)) >= k_) {
                 Trap();
                 return 0U;
+            }
+            if constexpr (PortZones) {
+                const uint32_t row = table3Ub_.GetValue(2), local = table3Ub_.GetValue(4);
+                const uint32_t first = table3Ub_.GetValue(12);
+                if ((row == UINT32_MAX ? local != UINT32_MAX : row >= tokens_ || local > members) ||
+                    !PortZoneReachable(uint32_t(args_->rank), table3Ub_.GetValue(8)) ||
+                    !first || first >= k_ || members > k_ - first) { Trap(); return 0U; }
             }
             done_.SetValue(task, 0);
         }
@@ -205,11 +250,19 @@ private:
                 const uint32_t token = uint32_t(table2Ub_.GetValue(1U));
                 const uint32_t members = table3Ub_.GetValue(0U);
                 if (!MembersArrived(source, token, members)) continue;
-                const uint32_t row = uint32_t(rows_.GetValue(task));
+                const uint32_t row = PortZones ? table3Ub_.GetValue(2) : uint32_t(rows_.GetValue(task));
+                const uint32_t operands = members + uint32_t(!PortZones || row != UINT32_MAX);
+                if constexpr (PortZones) {
+                    if (operands == 1U) {
+                        ForwardPacket(completed++ % outputLanes_, source, token, uint32_t(table2Ub_.GetValue(2)));
+                        done_.SetValue(task, 1);
+                        continue;
+                    }
+                }
                 if (dtype_ == UbxDispatch::DISPATCH_DEDUP_DATA_TYPE_FP16)
-                    Aggregate<half>(row, source, token, members + 1U);
+                    Aggregate<half>(row, source, token, operands);
                 else
-                    Aggregate<bfloat16_t>(row, source, token, members + 1U);
+                    Aggregate<bfloat16_t>(row, source, token, operands);
                 Send(completed++ % outputLanes_, source, token, uint32_t(table2Ub_.GetValue(2U)));
                 done_.SetValue(task, 1);
             }
@@ -227,7 +280,7 @@ private:
     __aicore__ inline GlobalTensor<float> MemberFlags(uint32_t source, uint32_t token)
     {
         GlobalTensor<float> flags;
-        flags.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(Inbox(source, token, 1U) + 480U));
+        flags.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(Inbox(source, token, PortZones ? table3Ub_.GetValue(12) : 1U) + 480U));
         flags.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         return flags;
     }
@@ -360,13 +413,15 @@ private:
 
         WaitFlag<HardEvent::V_MTE2>(lane);
 
-        if (member == 0U) {
+        const uint32_t local = PortZones ? table3Ub_.GetValue(4) : 0U;
+        if (member == local) {
             auto data = expert_[uint64_t(row) * h_];
 
             DataCopyPad(inputs_[lane * inputBytes_ / 2U], data, {1U, h_ * 2U, 0U, 0U, 0U},
                         {false, 0U, 0U, uint16_t(0)});
         } else {
-            LoadStageWire(Inbox(source, token, member), inputs_[lane * inputBytes_ / 2U], h_ * 2U);
+            const uint32_t remote = PortZones ? table3Ub_.GetValue(12) + member - uint32_t(local < member) : member;
+            LoadStageWire(Inbox(source, token, remote), inputs_[lane * inputBytes_ / 2U], h_ * 2U);
         }
         SetFlag<HardEvent::MTE2_V>(lane);
     }
@@ -410,6 +465,20 @@ private:
         Cast(low_.template ReinterpretCast<T>(), sum_, RoundMode::CAST_RINT, h_);
         PipeBarrier<PIPE_V>();
     }
+    // A one-member relay can forward the already flagged wire packet unchanged.
+    __aicore__ inline void ForwardPacket(uint32_t lane, uint32_t source, uint32_t token, uint32_t slot)
+    {
+        WaitFlag<HardEvent::MTE3_V>(lane);
+        auto packet = outputs_[lane * packetBytes_];
+        UbxTransport::Sync<HardEvent::V_MTE2>(7U);
+        DataCopy(packet, UbxTransport::Tensor(Inbox(source, token, table3Ub_.GetValue(12)), true), packetBytes_);
+        UbxTransport::Sync<HardEvent::MTE2_MTE3>(7U);
+        const uint64_t offset = window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET +
+                                (uint64_t(token) * k_ + slot) * packetBytes_;
+        SendReturnPacket<true>(*rdmaBatch_, args_, source, offset, packet, packetBytes_);
+        SetFlag<HardEvent::MTE3_V>(lane);
+    }
+
     __aicore__ inline void Send(uint32_t lane, uint32_t source, uint32_t token, uint32_t topk)
     {
         // Only output-lane reuse waits for MTE3; aggregation entry never does.
@@ -438,6 +507,7 @@ private:
     LocalTensor<uint32_t> readyTable3_;
     uint32_t readyTable3Stride_ = 0U;
     bool readyCached_ = false;
+    uint32_t zoneBegin_ = 0U, zoneCount_ = 0U;
 
     uint32_t recvCores_ = 0;
     ReturnBatch* rdmaBatch_ = nullptr;

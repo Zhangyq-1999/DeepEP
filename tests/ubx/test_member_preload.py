@@ -26,6 +26,7 @@ def test_member_preload_preserves_order_and_lane_bounds(tmp_path):
 #define __aicore__
 template<class T> struct View {
     T* data;
+    T GetValue(unsigned i) const { return data[i]; }
     View operator[](unsigned index) const { return {data + index}; }
     template<class U> View<U> ReinterpretCast() const { return {reinterpret_cast<U*>(data)}; }
 };
@@ -42,9 +43,10 @@ template<class T> void DataCopyPad(View<T> dst, View<T> src, Copy c, Pad<T>) {
 }
 WIRE
 enum class HardEvent { V_MTE2, MTE2_V };
-struct Reducer {
+template<bool PortZones> struct Reducer {
     unsigned inputSequence_, inputLanes_, inputBytes_, h_;
     View<uint16_t> expert_, inputs_;
+    View<uint32_t> table3Ub_;
     GM_ADDR inbox;
     std::vector<int> events;  // free -> acquired by MTE2 -> readable by Vector
     template<HardEvent E> void WaitFlag(unsigned lane) {
@@ -63,19 +65,29 @@ struct Reducer {
     }
 METHODS
 };
-void checkPreload(unsigned h, unsigned lanes, unsigned sequence, unsigned members) {
+template<bool PortZones = false>
+void checkPreload(unsigned h, unsigned lanes, unsigned sequence, unsigned members,
+                  unsigned local = 0, unsigned first = 1) {
     const unsigned blocks = (2 * h + 479) / 480;
     const unsigned pitch = (blocks * 480 + 127) / 128 * 128;
     const unsigned packet = blocks * 512;
     std::vector<uint16_t> input(lanes * pitch / 2 + 32, 0xffff), expert(2 * h);
-    std::vector<uint16_t> slots(members * packet / 2, 0xfffe);
+    std::vector<uint16_t> slots((first + members) * packet / 2, 0xfffe);
     for (unsigned i = 0; i < h; ++i) {
-        expert[h + i] = uint16_t(i);
-        for (unsigned m = 1; m < members; ++m)
-            slots[m * packet / 2 + i / 240 * 256 + i % 240] = uint16_t(m * 1031 + i);
+        for (unsigned m = 0; m < members; ++m) {
+            const auto value = uint16_t(m * 1031 + i);
+            if (m == local) expert[h + i] = value;
+            else {
+                const unsigned slot = first + m - unsigned(local < m);
+                slots[slot * packet / 2 + i / 240 * 256 + i % 240] = value;
+            }
+        }
     }
-    Reducer reducer{sequence, lanes, pitch, h, {expert.data()}, {input.data() + 16},
-                    reinterpret_cast<uint8_t*>(slots.data()), std::vector<int>(lanes)};
+    uint32_t directory[16]{};
+    directory[4] = local;
+    directory[12] = first;
+    Reducer<PortZones> reducer{sequence, lanes, pitch, h, {expert.data()}, {input.data() + 16},
+                    {directory}, reinterpret_cast<uint8_t*>(slots.data()), std::vector<int>(lanes)};
     reducer.PreloadInputs(1, 2, 3, members);
     for (unsigned m = 0; m < members; ++m) {
         const unsigned lane = (sequence + m) % lanes;
@@ -90,6 +102,8 @@ void checkPreload(unsigned h, unsigned lanes, unsigned sequence, unsigned member
         assert(input[i] == 0xffff && input[input.size() - 1 - i] == 0xffff);
 }
 int main() {
+    for (unsigned local : {0U, 2U, UINT32_MAX})
+        checkPreload<true>(4096U, 2U, 1U, 4U, local, 3U);
     for (unsigned h : {16U, 240U, 256U, 3584U, 3840U, 4096U})
         for (unsigned lanes = 1; lanes <= 6; ++lanes)
             for (unsigned sequence = 0; sequence < lanes; ++sequence)
