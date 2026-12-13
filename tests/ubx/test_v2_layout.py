@@ -125,10 +125,36 @@ int main() {
         const unsigned ub = deepep::ubx::combine_ub_bytes(budgetKiB * 1024);
         assert(ub == budgetKiB * 1024);
         using namespace UbxCombine::Pair8Layout;
+        for (unsigned rank = 0; rank < 16; ++rank) {
+            unsigned seen = 1U << rank;
+            unsigned ports = 1U << ((rank ^ 8U) / 2U);
+            for (unsigned sender = 0; sender < 7; ++sender) {
+                const unsigned peer = WavePeer(rank, sender);
+                assert(peer < 16 && !(seen & (1U << peer)));
+                assert((peer / 4U == rank / 4U) == (sender < 3));
+                seen |= 1U << peer;
+                if (sender >= 3) ports |= 1U << (peer / 2U);
+            }
+            assert(seen == (255U << (rank & 8U)));
+            // Two remote ports in the adjacent quad and the partner's port.
+            assert(ports == ((3U << (((rank ^ 4U) & ~3U) / 2U)) | (1U << ((rank ^ 8U) / 2U))));
+        }
         for (unsigned h = 32; h <= 8192; h += 32) {
             const auto width = TileWidth(h);
             assert(width % 256U == 0 && width <= maxTile && width * Tiles(h) >= h);
             assert((Tiles(h) - 1) * width < h);
+            unsigned copied = 0;
+            for (unsigned tile = 0; tile < Tiles(h); ++tile) {
+                const unsigned column = tile * width;
+                const unsigned valid = ValidWidth(h, column);
+                assert(valid && valid % 32 == 0 && valid <= width);
+                assert(column == copied && column + valid <= h);
+                const unsigned tail = (valid * 2U) % blockBytes;
+                assert(!tail || tail >= markerBytes);
+                assert(width * 2U % blockBytes == 0 && PacketBytes(width) <= mailboxBytes);
+                copied += valid;
+            }
+            assert(copied == h);
             assert(ArenaBytes(width, 16) <= ub);
             for (int k = 1; k <= 8; ++k)
                 for (int bs : {1, 32, 256, 512}) {

@@ -259,8 +259,11 @@ private:
             while (!AllReady(ConsumerDoneOff(bank_, 1U), kCores - 1U)) {}
             for (uint32_t i = 0; i < 4U; ++i) m.SetValue(i, epoch_);
             Fence<HardEvent::S_MTE3>();
-            for (uint32_t p = 0; p < kRanks; ++p)
-                if (p != rank_) DataCopy(Gm<uint64_t>(PeerUrmaBase(p) + CreditOff(rank_, bank_)), m, 4U);
+            // Only seven half-group peers and the subtotal partner wait for this bank.
+            for (uint32_t i = 0; i < 8U; ++i) {
+                const uint32_t p = i < 7U ? Pair8Layout::WavePeer(rank_, i) : rank_ ^ 8U;
+                DataCopy(Gm<uint64_t>(PeerUrmaBase(p) + CreditOff(rank_, bank_)), m, 4U);
+            }
             Fence<HardEvent::MTE3_S>();
         }
         PipeBarrier<PIPE_ALL>();
@@ -496,7 +499,7 @@ private:
         Fence<HardEvent::MTE3_S>();
     }
 
-    __aicore__ inline void Local(uint32_t peer, bool direct, uint32_t first = 0, uint32_t step = 1)
+    __aicore__ inline void CopyMesh(uint32_t peer, bool direct, uint32_t first = 0, uint32_t step = 1)
     {
         Collect(direct ? peer : peer ^ 8U);
         const uint64_t inbox = PeerUrmaBase(peer);
@@ -531,25 +534,28 @@ private:
     {
         expert_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expert));
         while (!AllReady(ScanMetaOff(bank_, 0), kReducers, 2)) {}
-        if (core_ == 9U) {
-            Local(rank_, false);
-            Local(rank_, true, 0, 2);  // Core 42 owns odd local DIRECT waves.
+        // Within the mesh, 0..2 send RELAY and 43/45/47 send DIRECT.
+        // Reuse the three freed stagers for self traffic, with one writer
+        // per (phase, wave). No staging or QP is needed for these copies.
+        if (core_ == 9U || (core_ >= 42U && core_ < 48U && !(core_ & 1U))) {
+            const uint32_t worker = core_ == 9U ? 0U : 1U + (core_ - 42U) / 2U;
+            CopyMesh(rank_, worker >= 2U, worker & 1U, 2U);
             return;
         }
         const bool stager = core_ >= 42U;
         const uint32_t sender = stager ? (core_ - 42U) / 2U : core_;
-        const bool fm = sender < 3U;
-        const uint32_t peer = fm ? (rank_ & ~3U) + ((rank_ + sender + 1U) & 3U)
-                                 : ((rank_ & ~3U) ^ 4U) + sender - 3U;
-        const bool direct = (core_ & 1U) != 0U;
-        if (stager && fm && direct) {
+        const uint32_t peer = Pair8Layout::WavePeer(rank_, sender);
+        if (sender < 3U) {
             WaitCredit(peer);
-            Local(peer, true);
+            CopyMesh(peer, stager);
             return;
         }
+
+        // Only the four cross-mesh senders and their two stagers use this ring.
         const uint32_t relayRows = Count(peer ^ 8U);
-        const bool fits = relayRows + (fm ? 0U : Count(peer)) <= kStageRingRows;
+        const bool fits = relayRows + Count(peer) <= kStageRingRows;
         if (stager) {
+            const bool direct = (core_ & 1U) != 0U;
             if (fits) {
                 Collect(direct ? peer : peer ^ 8U);
                 uint32_t slot = direct ? relayRows : 0U;
@@ -560,13 +566,12 @@ private:
                     else WriteMarker(m, base_ + StageReadyOff(bank_, sender, 2U*w + direct), epoch_);
                 }
             }
-            if (core_ == 42U) Local(rank_, true, 1, 2);
             return;
         }
         WaitCredit(peer);
-        batch_.Init(base_, peer, core_, fm ? 0U : core_ - 3U, ub_[kWqeScratchUb]);
+        batch_.Init(base_, peer, core_, core_ - 3U, ub_[kWqeScratchUb]);
         uint32_t slot = 0;
-        for (uint32_t phase = 0; phase < (fm ? 1U : 2U); ++phase) {
+        for (uint32_t phase = 0; phase < 2U; ++phase) {
             Collect(phase ? peer : peer ^ 8U);
             for (uint32_t w = 0; w < waves_; ++w) {
                 if (fits) SendStaged(w, phase, slot);

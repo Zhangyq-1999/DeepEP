@@ -12,6 +12,14 @@ static_assert(uint64_t(rowsPerStripe) * mailboxBytes <= deep_ep::kPair8ShapeStri
 static_assert(deep_ep::kEpServerDedupControlBytes + 2 * deep_ep::kPair8ShapeStripe +
               deep_ep::kEp16MaxPeerBiasBytes <= deep_ep::kEp16CombineMemBankBytes);
 
+// Physical ranks are consecutive within each four-card FM mesh. Other
+// traffic is confined to the adjacent mesh and the one paired subtotal rank.
+__aicore__ inline constexpr uint32_t WavePeer(uint32_t rank, uint32_t sender)
+{
+    if (sender < 3U) return (rank & ~3U) | ((rank + sender + 1U) & 3U);
+    return ((rank & ~3U) ^ 4U) + sender - 3U;
+}
+
 __aicore__ inline constexpr uint64_t CounterOffset(uint32_t core)
 {
     // Persistent MEM bank state belongs only to C0's control prefix.
