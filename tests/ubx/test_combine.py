@@ -174,6 +174,17 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
         reference.agree_check(lambda: torch.testing.assert_close(output.cpu(), expected * sign,
                               **tolerance), args, rank)
     if args.check_only:
+        if handle.world_size == 16:
+            # Force a recovery record for every compact row. Revisit both banks,
+            # then reuse the first one, without changing the timed workload.
+            zeros = torch.zeros_like(expected)
+            for _ in range(3):
+                boundary()
+                with torch.npu.stream(stream):
+                    expert.zero_()
+                    graph.replay()
+                stream.synchronize()
+                reference.agree_check(lambda: torch.testing.assert_close(output.cpu(), zeros, **tolerance), args, rank)
         return None
     state = reference.clock_alignment_state(buffer)
     native, session = state["native"], state["runtime"].native
