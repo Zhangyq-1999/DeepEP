@@ -33,8 +33,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_put_
 static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
 )", h, int(!bf16), e);
     } else if (pair8) {
-        // Every rank uses the compact inbox for unequal lengths. Only the worker
-        // split and the transport that publishes a subtotal vary between peers.
+        // Every rank uses the compact inbox for unequal lengths. Use MTE for all subtotals
+        // and split reducers according to the local and partner lengths.
         std::string defines;
         if (maxBs > 256U) {
             defines = "#define DEEPEP_PAIR8_PREFETCH 1\n";
@@ -44,7 +44,6 @@ static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
                 else if (bs > peerBs && bs >= 2U * peerBs) relays = 8U;
                 else if (bs >= 256U && peerBs >= 256U) relays = 20U;
                 defines += std::format("#define DEEPEP_PAIR8_RELAY_COUNT {}\n", relays);
-                if (bs > 256U && fullArena) defines += "#define DEEPEP_PAIR8_URMA_STRIPE 1\n";
             }
         }
         source = std::format(R"(

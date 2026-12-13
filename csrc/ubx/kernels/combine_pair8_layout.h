@@ -3,9 +3,6 @@
 #include <deep_ep/layout/ep/dispatch_ep16.hpp>
 
 namespace UbxCombine::Pair8Layout {
-constexpr uint32_t udmaScratchBytes = 256U;  // Up to three 64 B WQEs in the data-as-flag batch.
-// Subtotal staging follows the wave mailbox control and scan areas.
-constexpr uint64_t dafStageOffset = deep_ep::kEp16CombineUrmaBytes - (16ULL << 20U);
 constexpr uint32_t maxTile = 4096, slots = 8, contexts = 4;
 constexpr uint32_t blockBytes = 512, markerBytes = 32, tileRows = 128;
 constexpr uint32_t mailboxBlocks = maxTile * 2 / blockBytes + 1;
@@ -29,14 +26,19 @@ __aicore__ inline constexpr uint64_t BankOffset(uint32_t bank)
 __aicore__ inline constexpr uint32_t Tiles(uint32_t h) { return (h + maxTile - 1) / maxTile; }
 __aicore__ inline constexpr uint32_t TileWidth(uint32_t h)
 {
-    // One complete 512-byte fragment per 256 FP16/BF16 elements.
+    // Pad only inside UB. Every transmitted row and its mailbox start on a full block.
     return ((h + Tiles(h) * 256U - 1) / (Tiles(h) * 256U)) * 256U;
+}
+__aicore__ inline constexpr uint32_t ValidWidth(uint32_t h, uint32_t column)
+{
+    const uint32_t width = TileWidth(h);
+    return h - column < width ? h - column : width;
 }
 __aicore__ inline constexpr uint32_t PacketBytes(uint32_t width) { return width * 2 + blockBytes; }
 __aicore__ inline constexpr uint32_t ArenaBytes(uint32_t width, uint32_t waves)
 {
     const uint32_t send = 2 * PacketBytes(width) + tileRows * 12 + tileRows / 32 * (waves + 1) * markerBytes;
-    const uint32_t recv = (contexts * 4 + 2 * 2 + 2) * width + PacketBytes(width) + contexts * 512 +
+    const uint32_t recv = (contexts * 4 + 2 * 2) * width + PacketBytes(width) + contexts * 64 +
                           slots * mailboxBlocks * markerBytes + 256 + mailboxBlocks * markerBytes;
     return send > recv ? send : recv;
 }

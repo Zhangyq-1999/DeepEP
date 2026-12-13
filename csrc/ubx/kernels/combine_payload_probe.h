@@ -21,10 +21,12 @@ namespace UbxCombine::PayloadProbe {
 constexpr uint32_t fragmentBytes = Pair8Layout::blockBytes;
 constexpr uint32_t tileWidth = Pair8Layout::TileWidth(DEEPEP_PAIR8_ROW_HIDDEN);
 constexpr uint32_t payloadBytes = 2U * tileWidth, fragments = payloadBytes / fragmentBytes;
-constexpr uint32_t witness = 480, blocksPerSlot = Pair8Layout::mailboxBlocks;
+// The first word is inside even a 32-element BF16 tail. Never poll hardware padding.
+constexpr uint32_t witness = 0, blocksPerSlot = Pair8Layout::mailboxBlocks;
 constexpr uint32_t stride = Pair8Layout::mailboxBytes, footerBlock = blocksPerSlot - 1U;
-constexpr uint32_t escapeReady = 1U << fragments, footer = footerBlock * fragmentBytes + witness;
-static_assert(fragments > 0 && fragments <= footerBlock);
+constexpr uint32_t oneUnit = 1U << fragments, footer = footerBlock * fragmentBytes + witness;
+static_assert(payloadBytes % fragmentBytes == 0 && stride % fragmentBytes == 0);
+static_assert(fragments > 0 && fragments <= footerBlock && fragments <= 16U);
 
 // A zeroed SHMEM stripe is empty. Encode only a zero witness as 1. A row
 // containing either 0 or 1 also publishes a 32-byte record with the bitmap of
@@ -35,7 +37,7 @@ __simd_vf__ inline void Encode(__ubuf__ uint32_t* first, __ubuf__ uint32_t* reco
     uint32_t n = fragments, headerWords = 8, firstWord = 1;
     const auto active = asc_update_mask_b32(n);
     vector_int32_t lane = asc_arange(0);
-    vector_uint32_t index, ones, zeros, bits, zeroBits, special, sum, hasEscape, value, header;
+    vector_uint32_t index, ones, zeros, bits, codes, sum, header;
     asc_duplicate_scalar(ones, 1U, all);
     asc_duplicate_scalar(zeros, 0U, all);
     asc_shiftleft_scalar(index, reinterpret_cast<vector_uint32_t&>(lane), int16_t(7), all);
@@ -43,13 +45,12 @@ __simd_vf__ inline void Encode(__ubuf__ uint32_t* first, __ubuf__ uint32_t* reco
     const auto empty = asc_eq_scalar(probes, 0U, active);
     asc_scatter(first, ones, index, empty);
     asc_shiftleft(bits, ones, lane, active);
-    asc_select(zeroBits, bits, zeros, empty);
-    asc_reduce_sum(sum, zeroBits, active);
-    asc_duplicate_scalar(special, 0U, all);
-    asc_duplicate_scalar_merge(special, escapeReady, asc_lt_scalar(probes, 2U, active));
-    asc_reduce_max(hasEscape, special, active);
-    asc_or(value, sum, hasEscape, all);
-    asc_select(header, value, zeros, asc_update_mask_b32(firstWord));
+    // The low bits recover zeros. Count literal ones above the bitmap so a row
+    // with only literal ones still publishes a nonempty footer. At most 16 lanes.
+    asc_select(codes, bits, zeros, empty);
+    asc_duplicate_scalar_merge(codes, oneUnit, asc_eq_scalar(probes, 1U, active));
+    asc_reduce_sum(sum, codes, active);
+    asc_select(header, sum, zeros, asc_update_mask_b32(firstWord));
     asc_storealign(record, header, asc_update_mask_b32(headerWords));
 }
 
@@ -100,16 +101,6 @@ __aicore__ inline void PadTile(AscendC::LocalTensor<uint8_t> packet, uint32_t el
     }
 }
 
-__aicore__ inline void CopyAndPut(const __gm__ UbxDispatch::CommArgs* args, uint32_t peer, uint64_t offset,
-                                  AscendC::LocalTensor<uint8_t> packet, AscendC::GlobalTensor<uint16_t> source,
-                                  uint32_t lane, uint32_t elements)
-{
-    AscendC::DataCopy(packet.ReinterpretCast<uint16_t>(), source, elements);
-    UbxTransport::Sync<AscendC::HardEvent::MTE2_V>(lane);
-    PadTile(packet, elements);
-    Put(args, peer, offset, packet);
-}
-
 __aicore__ inline void Load(AscendC::LocalTensor<uint16_t> input, AscendC::GlobalTensor<uint8_t> src,
                             AscendC::LocalTensor<float> snapshot, uint32_t row, AscendC::LocalTensor<float> zeros)
 {
@@ -120,8 +111,8 @@ __aicore__ inline void Load(AscendC::LocalTensor<uint16_t> input, AscendC::Globa
     // Read the complete row before resetting its probes. A racing reset would
     // overwrite real BF16 data. Only escaped zero words need a Vector repair.
     UbxTransport::Sync<HardEvent::MTE2_MTE3>(7U);
-    DataCopyPad(src[witness], zeros.ReinterpretCast<uint8_t>(), {uint16_t(blocksPerSlot), 32U, 0U, 480U, 0U});
-    if (bitmap & (escapeReady - 1U)) {
+    DataCopyPad(src[witness], zeros.ReinterpretCast<uint8_t>(), {uint16_t(blocksPerSlot), 32U, 0U, fragmentBytes - 32U, 0U});
+    if (bitmap & (oneUnit - 1U)) {
         UbxTransport::Sync<HardEvent::MTE2_V>(7U);
         RestoreZeros(reinterpret_cast<__ubuf__ uint32_t*>(data[witness].GetPhyAddr()), bitmap);
         PipeBarrier<PIPE_V>();
