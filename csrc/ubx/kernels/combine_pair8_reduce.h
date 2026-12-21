@@ -74,12 +74,14 @@ __simd_vf__ inline void AddTwo(__ubuf__ float* accum, __ubuf__ Element* a, __ubu
     }
 }
 
-class RowQueue {
+template <uint32_t Depth>
+class InputQueue {
+    static_assert(Depth == 2U || Depth == 4U);
     uint32_t used_ = 0;
 public:
     __aicore__ inline uint32_t Acquire() {
-        const uint32_t lane = used_ & 1U;
-        if (used_ >= 2) asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(lane));
+        const uint32_t lane = used_ & (Depth - 1U);
+        if (used_ >= Depth) asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(lane));
         ++used_;
         return lane;
     }
@@ -93,9 +95,10 @@ public:
         asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(lane));
     }
     __aicore__ inline void Drain() {
-        for (uint32_t lane = 0; lane < 2 && lane < used_; ++lane)
+        for (uint32_t lane = 0; lane < Depth && lane < used_; ++lane)
             asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(lane));
         used_ = 0;
     }
 };
+using RowQueue = InputQueue<2U>;
 }  // namespace UbxCombine::Pair8Reduce

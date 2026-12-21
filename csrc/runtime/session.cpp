@@ -197,6 +197,9 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         (udma || ep16_pair8_urma) ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA)
                                   : ACLSHMEM_DATA_OP_MTE;
 #ifdef DEEPEP_LL_RDMA
+    if (ep16_pair8_urma && ll_rdma_)
+        attr.option_attr.data_op_engine_type = static_cast<data_op_engine_type_t>(
+            ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_ROCE);
     if (cross_host_roce)
         attr.option_attr.data_op_engine_type = static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
 #endif
@@ -222,13 +225,17 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         if (cross_host_roce) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
 #endif
         if (ep16_pair8_urma) {
-            // Compact11 sparse UDMA QPs (11 allocated / 8 active Jettys < 32/UDIE)
-            // coexist with MTE peerMems for EP16 BS<=256 MEM + BS>256 Pure-URMA Combine.
+            // Keep QP 0 reserved. Each RoCE peer has four independent writers.
+            if (ll_rdma_) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, 5U), "EP16 Combine RoCE QPs");
             check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 8U), "aclshmemx_set_qp_num(EP16 Pair8 URMA)");
             if (set_masks) {
                 std::vector<uint64_t> masks(size, 0ULL);
                 for (int peer = 0; peer < size; ++peer) {
-                    masks[peer] = (peer == rank) ? 0ULL : (((rank >> 2) == (peer >> 2)) ? 1ULL : 0xffULL);
+                    if (peer == rank) continue;
+                    const unsigned relative = static_cast<unsigned>(peer ^ rank);
+                    // One physical writer per SQ. FM uses QPs 5..7, Clos 0..3,
+                    // and the partner returning subtotals uses QP 4.
+                    masks[peer] = relative < 4U ? (1ULL | (ll_rdma_ ? 1ULL << (4U + relative) : 0ULL)) : 0xffULL;
                 }
                 check(set_masks(masks.data(), masks.size()), "aclshmemx_set_udma_peer_qp_masks(EP16 Pair8 URMA)");
                 sparse_qp_enabled_ = true;

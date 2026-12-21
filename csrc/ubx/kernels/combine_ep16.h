@@ -1,9 +1,12 @@
 // Copyright (c) 2026, Lu Lu
 #pragma once
 
-#include <ubx/kernels/combine_pair8.h>
-#ifdef DEEPEP_PAIR8_WAVE_MAILBOX
-#include <ubx/kernels/combine_pair8_urma.h>
+#include <ubx/kernels/combine_ep16_compact.h>
+#ifdef EP16_PACKED
+#include <ubx/kernels/combine_ep16_packed.h>
+#endif
+#ifdef EP16_NETWORK
+#include <ubx/kernels/combine_ep16_urma.h>
 #endif
 
 namespace UbxCombine::Pair8 {
@@ -39,8 +42,8 @@ __aicore__ inline void ZeroTail(GM_ADDR output, uint32_t first, uint32_t end)
 }
 
 __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR counts,
-                                 GM_ADDR plan, GM_ADDR output, uint32_t experts, uint32_t bs,
-                                 uint32_t rowLimit, uint32_t pitch, GM_ADDR lengths)
+                                  GM_ADDR ids, GM_ADDR weights, GM_ADDR output, uint32_t bs,
+                                  uint32_t rowLimit, uint32_t pitch, GM_ADDR lengths)
 {
     GlobalTensor<uint32_t> src;
     src.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(lengths));
@@ -49,30 +52,32 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
     DataCopy(params, src, 16U);
     SetFlag<HardEvent::MTE2_V>(EVENT_ID7);
 
-    // Stage the independent entry reads in disjoint UB lines before waiting.
-    // Local counters have independent lifetimes. Only the selected one is written.
     const auto* args = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
     const uint32_t rank = args->rank, core = GetBlockIdx();
     const auto local = args->peerMems[rank];
+    // These reads target disjoint UB lines. Only the selected transport
+    // advances its generation. A replay can switch transport safely.
     Kernel::PrefetchBank(local, core);
-    bool needsRows = core < senders;
-#ifdef DEEPEP_PAIR8_WAVE_MAILBOX
-    LocalTensor<uint64_t> epoch(TPosition::VECCALC, 352U, 4U);
-    // Every rank running the wave protocol has own > 416 and bs >= own.
-    // A small physical output can still receive rows from a long peer.
-    if (bs > Pair8Layout::compactTokenLimit) {
-        Pair8Urma::Kernel::PrefetchEpoch(epoch, local, rank, core);
-        needsRows = needsRows || (core >= 10U && core < 42U);
-    }
+#ifdef EP16_PACKED
+    constexpr bool packed = true;
+    Pair8Codec::PrefetchEpoch(local, core);
+#else
+    constexpr bool packed = false;
 #endif
+#ifdef EP16_NETWORK
+    constexpr bool network = true;
+    LocalTensor<uint64_t> epoch(TPosition::VECCALC, 352U, 4U);
+    Pair8Urma::Kernel::PrefetchEpoch(epoch, local, rank, core);
+#else
+    constexpr bool network = false;
+#endif
+    const bool needsRows = network || core < senders;
     LocalTensor<int32_t> last(TPosition::VECCALC, 320U, 8U);
     if (needsRows) {
         GlobalTensor<int32_t> prefix;
         prefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(counts));
-        DataCopyPad(last, prefix[experts - 1U], {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
+        DataCopyPad(last, prefix[EP16_EXPERTS - 1U], {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
     }
-    // The vector pipe depends only on the first copy. The other reads
-    // can still be in flight while it reduces all 16 source lengths.
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID7);
     LengthBounds(reinterpret_cast<__ubuf__ uint32_t*>(params.GetPhyAddr()),
                  reinterpret_cast<__ubuf__ uint32_t*>(bounds.GetPhyAddr()));
@@ -81,28 +86,33 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
     const uint32_t rows = needsRows ? uint32_t(last.GetValue(0U)) : 0U;
     UbxTransport::Sync<HardEvent::V_S>(7);
     const uint32_t low = bounds.GetValue(0U), high = bounds.GetValue(8U);
-    if (high > pitch || own > bs) {
-        Trap();
-        return;
-    }
-#ifdef DEEPEP_PAIR8_URMA_STRIPE
-    constexpr bool fullArena = true;
-#else
-    constexpr bool fullArena = false;
+    if (high > pitch || own > bs) { Trap(); return; }
+
+    const auto transport = Pair8Layout::SelectTransport(low, high, packed, network);
+    switch (transport) {
+#ifdef EP16_NETWORK
+        case Pair8Layout::Transport::Network: {
+            const uint64_t prev = epoch.GetValue(0U);
+            UbxTransport::Sync<HardEvent::S_MTE2>(7);
+            Pair8Urma::Kernel wave(prev, rows);
+            wave.Run(comm, expert, destinations, ids, weights, output, own, peer, rowLimit);
+            break;
+        }
 #endif
-    const auto schedule = Pair8Layout::MakeSchedule(own, peer, low, high, fullArena);
-#ifdef DEEPEP_PAIR8_WAVE_MAILBOX
-    if (schedule.waveMailbox) {
-        const uint64_t previousEpoch = epoch.GetValue(0U);
-        UbxTransport::Sync<HardEvent::S_MTE2>(7);
-        Pair8Urma::Kernel wave(previousEpoch, rows);
-        wave.Run(comm, expert, destinations, plan, output, own, peer, rowLimit, pitch);
-    } else
+#ifdef EP16_PACKED
+        case Pair8Layout::Transport::Packed: {
+            UbxTransport::Sync<HardEvent::S_MTE2>(7);
+            Pair8Codec::CodecKernel codec;
+            codec.Run(comm, expert, destinations, ids, output, own, peer, high, rows, weights, EP16_EXPERTS);
+            break;
+        }
 #endif
-    {
-        UbxTransport::Sync<HardEvent::S_MTE2>(7);
-        Kernel compact(schedule, rows);
-        compact.Run(comm, expert, destinations, plan, output, own, rowLimit, peer, pitch);
+        default: {
+            const auto schedule = Pair8Layout::MakeSchedule(own, peer, low, high);
+            UbxTransport::Sync<HardEvent::S_MTE2>(7);
+            Kernel compact(schedule, rows);
+            compact.Run(comm, expert, destinations, ids, output, own, rowLimit, peer, weights);
+        }
     }
     if (bs > own) ZeroTail(output, own, bs);
 }

@@ -16,29 +16,31 @@ inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uin
     std::string source;
     const bool pair8 = world == 16U;
     if (pair8) {
-        // Capacity bounds the compiled variants. The device chooses the
-        // active schedule from the current Dispatch counts on each replay.
+        // Compile at most three capacity bands per shape. The live lengths
+        // select a common transport on device on every graph replay.
+        const uint32_t waves = pitch <= 16U ? 1U : pitch <= 384U ? 12U : 16U;
         std::string defines;
-        if (ub_bytes >= 128U * 1024U && pitch > 256U) {
-            defines += "#define DEEPEP_PAIR8_URMA_STRIPE 1\n";
-            if (pitch > UbxCombine::Pair8Layout::compactTokenLimit) {
-                defines += "#define DEEPEP_PAIR8_WAVE_MAILBOX 1\n";
-                if (ub_bytes >= 192U * 1024U) defines += "#define DEEPEP_PAIR8_FINAL_PAIR 1\n";
-            }
+        // These two codecs use eight BF16 inputs and a 4096-element row.
+        // Every shape retains the tiled path for arbitrary per-rank lengths.
+        if (bf16 && h == 4096 && k == 8 && ub_bytes >= 192U * 1024U) {
+            if (pitch > 16U) defines += "#define EP16_PACKED 1\n";
+            if (pitch > 384U) defines += "#define EP16_NETWORK 1\n";
         }
         source = std::format(R"(
 {}#define DEEPEP_PAIR8_ROW_HIDDEN {}
 #define DEEPEP_PAIR8_WAVES {}
 #define DEEPEP_PAIR8_FP16 {}
-#include <ubx/kernels/combine_pair8_device.h>
+#define EP16_TOPK {}
+#define EP16_EXPERTS {}
+#include <ubx/kernels/combine_ep16.h>
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_put_jit(
-    GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR plan, GM_ADDR output,
+    GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR ids, GM_ADDR weights, GM_ADDR output,
     uint32_t bs, uint32_t rowLimit, uint32_t pitch, GM_ADDR lengths)
 {{
-    UbxCombine::Pair8::RunDevice(comm, expert, destination, counts, plan, output, {}, bs, rowLimit, pitch, lengths);
+    UbxCombine::Pair8::RunDevice(comm, expert, destination, counts, ids, weights, output, bs, rowLimit, pitch, lengths);
 }}
 static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
-)", defines, h, (pitch + 31U) / 32U, int(!bf16), e);
+)", defines, h, waves, int(!bf16), k, e);
     } else {
         const auto group = LlGroupForWorld(world);
         source = std::format(R"(
@@ -64,7 +66,7 @@ static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
     launch.num_blocks = cores;
     launch.num_ubuf_bytes = ub_bytes;
     if (pair8) {
-        jit->launch(kernel, launch, comm, expert, destination, counts, relay, output, bs, plan.capacityRows, pitch, deviceLengths);
+        jit->launch(kernel, launch, comm, expert, destination, counts, relay, weights, output, bs, plan.capacityRows, pitch, deviceLengths);
         return;
     }
     jit->launch(kernel, launch, comm, expert, destination, counts, weights, types, relay, mask, output, tiling,

@@ -506,12 +506,13 @@ class ElasticBuffer:
             with npu.stream(runtime.stream):
                 producer.current_stream_wait()
                 indices = topk_idx.clone() if do_handle_copy else topk_idx
+                weights = topk_weights.clone() if ep16 and do_handle_copy else topk_weights
                 for value in (hidden, topk_idx, indices, topk_weights, scales, smooth):
                     if value is not None:
                         value.record_stream(runtime.stream)
                 # Every allocation is kept alive on error after the first collective.
                 retained = (
-                    (hidden, indices, topk_weights)
+                    (hidden, indices, weights)
                     + (() if scales is None else (scales,))
                     + (() if smooth is None else (smooth,))
                 )
@@ -541,7 +542,7 @@ class ElasticBuffer:
                     tensors = {
                         "input": hidden,
                         "indices": indices.to(torch.int32),
-                        "weights": topk_weights,
+                        "weights": weights,
                         "scales": scales,
                         "output": output,
                         "output_scales": output_scales,
@@ -604,6 +605,7 @@ class ElasticBuffer:
                     if ep16:
                         result._put_route_tag = native.low_latency_pair8_tag
                         result.pair8_plan = tensors["pair8_plan"]
+                        result._combine_routes = (indices, weights)
                         result.num_tokens_per_rank = tensors["num_tokens_per_rank"]
                     else:
                         if runtime.ll_backend == "rdma":

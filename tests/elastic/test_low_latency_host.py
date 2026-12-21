@@ -111,6 +111,9 @@ def test_ep16_dispatch_retains_pair8_for_every_shape(monkeypatch, h, e, k, smoot
     handle, tensors = result[3], launches[0]
     assert tensors["pair8_plan"].shape == (2, capacity, 16)
     assert tensors["pair8_plan"].dtype == "torch.int32"
+    ids, weights = handle._combine_routes
+    assert ids.shape == (b, k) and ids.dtype == "torch.int64"
+    assert weights is tensors["weights"] and weights.dtype == "torch.float32"
     assert handle.pair8_plan is tensors["pair8_plan"]
     assert handle.pair8_plan.shape == (2, capacity, 16)
     assert handle.num_tokens_per_rank is tensors["num_tokens_per_rank"]

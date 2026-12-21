@@ -289,31 +289,21 @@ int main() {
     subprocess.run([str(binary)], check=True)
 
 
-@pytest.mark.parametrize("hidden", [256, 3840, 4096])
-def test_ep16_gm_partition_and_urma_addresses(tmp_path, hidden):
+def test_ep16_gm_partition_and_urma_addresses(tmp_path):
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler unavailable")
     root = Path(st.__file__).resolve().parents[2]
-    urma = (root / "csrc/ubx/kernels/combine_pair8_urma.h").read_text()
-    constants = urma[urma.index("constexpr uint32_t kHidden"):urma.index("#if defined(__CCE_AICORE__)")]
-    addresses = urma[urma.index("    __aicore__ static constexpr uint64_t DirectOff"):
-                     urma.index("    __aicore__ inline void WaitCredit")]
     source = tmp_path / "ep16_gm_partition.cpp"
     source.write_text(
         "#include <cassert>\n#include <algorithm>\n#include <initializer_list>\n"
         "#include <utility>\n#include <vector>\n"
-        "#include <ubx/kernels/combine_pair8_layout.h>\n"
-        f"#define DEEPEP_PAIR8_ROW_HIDDEN {hidden}U\n"
-        "namespace UbxCombine::PayloadProbe {\n"
-        "constexpr uint32_t tileWidth = Pair8Layout::TileWidth(DEEPEP_PAIR8_ROW_HIDDEN);\n}\n"
-        "namespace UbxCombine::Pair8Urma {\n" + constants +
-        "\nstruct AddressView {\n" + addresses + "\n};\n}\n" + r"""
+        "#include <ubx/kernels/combine_ep16_mailbox.h>\n" + r"""
 int main() {
     using namespace deep_ep;
     namespace Mem = UbxCombine::Pair8Layout;
     namespace U = UbxCombine::Pair8Urma;
-    using A = U::AddressView;
+    using A = U::Mailbox;
     constexpr uint64_t mib = 1ULL << 20U;
     static_assert(kEp16DispatchBankBytes == 256U * mib);
     static_assert(kEp16CombineMemBase == 1024U * mib);
@@ -330,6 +320,39 @@ int main() {
             const uint32_t source = (global * (((1U << 24U) + m - 1U) / m)) >> 24U;
             assert(source == global / m && global - source * m == global % m);
         }
+    for (uint32_t high = 0; high <= 512; ++high) {
+        using T = Mem::Transport;
+        const T expected = high <= 16 ? T::Raw : high <= 384 ? T::Packed : T::Network;
+        assert(Mem::SelectTransport(high, high, true, true) == expected);
+        assert(Mem::SelectTransport(high, high, false, false) == T::Raw);
+        for (uint32_t low = 0; low < high; ++low)
+            assert(Mem::SelectTransport(low, high, true, true) == T::Raw);
+    }
+    for (unsigned bs = 385; bs <= 512; ++bs) {
+        const auto waves = Mem::WaveCount(bs);
+        // D3 may trail D4, D5 or both. Every wave must still be consumed once.
+        for (unsigned bypass = 0; bypass <= 2; ++bypass) {
+            U::FinalCursor cursor;
+            unsigned consumed = 0, w = 0;
+            while (w < waves) {
+                if (w == 3 && cursor.next < 4 + bypass) cursor.Miss(w, waves);
+                assert(!(consumed & (1U << w)));
+                consumed |= 1U << w;
+                const auto next = cursor.Following(w);
+                assert(cursor.FullWave(next, bs) == ((next + 1U) * 64U <= bs));
+                cursor.Done(w);
+                assert(w == next);
+            }
+            assert(consumed == (1U << waves) - 1U);
+        }
+    }
+    for (unsigned own = 0; own <= 512; ++own) {
+        for (unsigned peer = 0; peer <= 512; ++peer) {
+            const auto sched = Mem::MakeSchedule(own, peer, 0, 512);
+            assert(sched.relays * 32 >= peer);
+            assert((32 - sched.relays) * 32 >= own);
+        }
+    }
     for (uint32_t h = 32U; h <= 8192U; h += 32U) {
         assert(Mem::Tiles(h) <= 2U && Mem::TileWidth(h) <= 4096U);
         assert(Mem::PacketBytes(Mem::TileWidth(h)) <= Mem::mailboxBytes);
@@ -383,11 +406,8 @@ int main() {
         data.push_back({A::ExpertStageOff(b, 0U, 0U),
                         A::ExpertStageOff(b, 6U, 2047U) + U::kRowBytes});
     }
-    // Credit banks are interleaved by peer, so check their full shared region.
     control.push_back({A::EpochOff(0U), A::EpochOff(55U) + U::kLine});
-    control.push_back({A::EpochSrcOff(0U), A::EpochSrcOff(55U) + U::kLine});
-    control.push_back({A::CreditOff(0U, 0U), A::CreditOff(15U, 1U) + U::kLine});
-    control.push_back({A::ConsumerDoneOff(0U, 0U), A::ConsumerDoneOff(1U, 55U) + U::kLine});
+    static_assert(A::EpochSrcOff(0U) == A::EpochOff(0U));
     control.push_back({A::WaveRelayOff(0U, 0U, 0U), A::WaveRelayOff(1U, 15U, 7U) + U::kLine});
     control.push_back({A::WaveDirectOff(0U, 0U, 0U), A::WaveDirectOff(1U, 15U, 7U) + U::kLine});
     control.push_back({A::WaveStage1Off(0U, 0U), A::WaveStage1Off(1U, 7U) + U::kLine});
