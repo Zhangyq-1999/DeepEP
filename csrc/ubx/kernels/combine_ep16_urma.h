@@ -326,33 +326,7 @@ __simt_vf__ __launch_bounds__(32) inline void ReadDirectory(
     if (lane == 31U) totals[0] = packed;
 }
 #include <ubx/kernels/combine_ep16_queue.h>
-// SHMEM writes the first unsignaled descriptor and the last signaled one.
-// Only the interior descriptors differ by sequence, owner and addresses.
-static_assert(ACLSHMEMI_K_RDMA_BACKEND == aclshmemi_rdma_backend_t::HNS_1825);
-static_assert(sizeof(aclshmemi_hns_1825_wqe_ctrl_seg_t) == 16U &&
-              sizeof(aclshmemi_hns_1825_wqe_rdma_task_seg_t) == 32U &&
-              sizeof(aclshmemi_hns_1825_wqe_data_seg_t) == 16U);
-__simt_vf__ __launch_bounds__(32) inline void FillDeferredWrites(
-    __ubuf__ uint64_t* wqes, __ubuf__ const uint32_t* rows, uint32_t pending,
-    uint32_t head, uint32_t depth, uint64_t src, uint64_t dst)
-{
-    // On the little-endian AIV, owner_sl is byte 0 and the two sequence
-    // bits occupy the high nibble of byte 2 in network-order wf_bdsl.
-    constexpr uint64_t variable = 0x00300080ULL;
-    const uint64_t fixed = wqes[0] & ~variable;
-    for (uint32_t i = 1U + threadIdx.x; i < pending; i += 32U) {
-        auto* out = wqes + i * 8U;
-        const uint32_t index = head + i;
-        out[0] = fixed | ((index & depth) ? 0x80U : 0U) | ((index & 3U) << 20U);
-        out[1] = wqes[1];
-        out[2] = wqes[2];
-        out[3] = wqes[3];
-        out[4] = __builtin_bswap64(dst + uint64_t(rows[i] & 4095U) * kRowBytes);
-        out[5] = wqes[5];
-        out[6] = __builtin_bswap64(src + uint64_t(i) * kRowBytes);
-        out[7] = wqes[7];
-    }
-}
+
 // Each relay needs only the K bits belonging to its half, not
 // the individual expert IDs. The source keeps its original ids and weights.
 __simt_vf__ __launch_bounds__(32) inline void DecodeOwnerSlots(
@@ -425,9 +399,11 @@ class Kernel : private Mailbox {
     // The stager has finished partitioning before it uses this scratch.
     static constexpr uint32_t kNicUb = kSkewUb;
     static constexpr uint32_t kNicWorkspace = 64U + kWaveTokens * 128U;
-    // When different cores own the two waves, their UBs are already separate.
-    static constexpr uint32_t kPreviousUb = kNicUb;
-    static_assert(kPreviousUb + kNicWorkspace <= kUbBytes - 512U);
+    // The two submits share one QP but cannot reuse workspace until Quiet.
+    static constexpr uint32_t kSecondNicUb = (kNicUb + kNicWorkspace + 511U) & ~511U;
+    static constexpr uint32_t kDrainUb = kSecondNicUb + kNicWorkspace;
+    static_assert(kDrainUb + 128U <= kUbBytes - 512U);
+    static_assert(kWaveTokens <= ACLSHMEM_ROCE_QP_AGGREGATE_MAX_OPS);
     // The stager and sender both have this owner's counts. Keep empty and
     // unusually dense waves on URMA, including their ready notifications.
     __aicore__ inline uint32_t SecondNicWave() const
@@ -442,7 +418,6 @@ class Kernel : private Mailbox {
     {
         return (rank_ ^ peer) - 4U < 8 && rows && rows <= kWaveTokens;
     }
-    // A peer can have two waves in flight, each on its own SQ.
     __aicore__ inline bool OffloadPrevious(uint32_t peer, uint32_t rows) const
     {
         constexpr uint32_t peers = 4U;
@@ -473,35 +448,20 @@ class Kernel : private Mailbox {
         return w >= kRelayFirst;
     }
     static_assert(kWaveTokens == 64U);
-    uint64_t packedRows_ = 0;
-    uint32_t packedBase_ = 0;
-    bool allPacked_ = true;
     __aicore__ static constexpr uint64_t NicMapOff(uint32_t bank, uint32_t wave, uint32_t producer)
     {
         return kControlOffset + kNicMapCtrl +
                ((bank * kMaxWaves + wave) * kMapStride + (producer & 3U)) * kNicMapBytes;
     }
-    __aicore__ inline uint32_t NicBytes(uint32_t slot) const
+    __aicore__ inline uint64_t StagePacked(GlobalTensor<uint16_t>& expert, uint32_t start, uint32_t n,
+                                          uint32_t sender)
     {
-        return (packedRows_ >> (slot - packedBase_)) & 1ULL ? WaveCodec::wireBytes : kRowBytes;
-    }
-    template<bool Native = false>
-    __aicore__ inline void StagePacked(GlobalTensor<uint16_t>& expert, uint32_t start, uint32_t n,
-                                       uint32_t sender, uint32_t stage = 0U, bool append = false,
-                                       uint32_t bucket = 0U)
-    {
-        // The native sender retains its SQ image at low UB addresses. Its
-        // peer scan is finished, so reuse only the scan scratch above the list.
-        constexpr uint32_t scratch = Native ? kSkewUb : kPayloadUb;
+        constexpr uint32_t scratch = kPayloadUb;
         auto* table = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr()) + start;
         auto map = ub_[scratch + kCodecSlots * kCodecSlotBytes].ReinterpretCast<uint64_t>();
-        if (!append) {
-            map.SetValue(0U, epoch_);
-            for (uint32_t i = 1; i < 12U; ++i) map.SetValue(i, 0ULL);
-            packedBase_ = start;
-            packedRows_ = 0;
-            allPacked_ = true;
-        }
+        map.SetValue(0U, epoch_);
+        for (uint32_t i = 1; i < 12U; ++i) map.SetValue(i, 0ULL);
+        uint64_t packedRows = 0;
         // Issue a second row before consuming the first vector completion.
         // A slot may be reused only after its raw or encoded store has retired.
         for (uint32_t i = 0; i <= n; ++i) {
@@ -529,118 +489,61 @@ class Kernel : private Mailbox {
             auto bits = map.ReinterpretCast<uint32_t>();
             const uint32_t word = 8U + (key >> 5U);
             bits.SetValue(word, bits.GetValue(word) | (uint32_t(packed) << (key & 31U)));
-            if constexpr (!Native) {
-                packedRows_ |= uint64_t(packed) << j;
-                allPacked_ &= packed;
-            }
-            auto dst = Gm<uint8_t>(base_ + ExpertStageOff(bank_, sender, (Native ? stage : start) + j), true);
+            packedRows |= uint64_t(packed) << j;
+            auto dst = Gm<uint8_t>(base_ + ExpertStageOff(bank_, sender, start + j), true);
             WaitFlag<HardEvent::V_MTE3>(ev);
             if (packed) DataCopy(dst, packet, WaveCodec::wireBytes);
             else DataCopy(dst, raw, kRowBytes);
             if (j + kCodecSlots < n) SetFlag<HardEvent::MTE3_MTE2>(ev);
         }
-
+        return packedRows;
     }
-    // Freeze W3's producer index before W6 reuses the SQ and UB cache.
-    uint32_t firstHead_ = 0;
+
     __aicore__ inline uint32_t SliceQp(uint32_t peer) const
     {
         return core_ & 1U ? DirectQp<true>(peer) : DirectQp<false>(peer);
     }
-    __aicore__ inline void CompleteFirst(uint32_t peer, uint32_t qp)
+
+    template<bool Later, bool Split>
+    __aicore__ inline void PostDirect(GlobalTensor<uint16_t>& expert, uint32_t peer, uint32_t qp,
+                                      uint32_t sender, uint32_t start, uint32_t n)
     {
-        static_assert(ACLSHMEMI_K_RDMA_BACKEND == aclshmemi_rdma_backend_t::HNS_1825);
-        auto buf32 = ub_[kNicUb].ReinterpretCast<uint32_t>();
-        auto buf64 = ub_[kNicUb + UB_ALIGN_SIZE].ReinterpretCast<uint64_t>();
-        if (aclshmemi_roce_poll_cq<ACLSHMEMI_K_RDMA_BACKEND>(peer, qp, firstHead_, buf64, buf32, 6U))
-            Trap();
-    }
-    template <bool Previous, bool Ordered = false>
-    __aicore__ inline void PostDirect(uint32_t peer, uint32_t sender, uint32_t first,
-                                     uint32_t n, uint32_t slot)
-    {
-        const uint32_t qp = Ordered ? SliceQp(peer) : DirectQp<Previous>(peer);
-        auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(ub_[Previous ? kPreviousUb : kNicUb].GetPhyAddr());
-        auto* tasks = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr()) + first;
-        aclshmemx_submit_state_t state{};
-        // Local symmetric offsets are identical to the original URMA writes.
-        // The SIMT builder clones the first length. A mixed bucket uses
-        // individual descriptors, still one submit and terminal CQE per SQ.
-        if (allPacked_) {
-            if (n > 1U) {
-                const uint64_t src = base_ + ExpertStageOff(bank_, sender, slot);
-                const uint32_t firstRow = tasks[0];
-                aclshmemx_roce_qp_put_nbi(
-                    reinterpret_cast<__gm__ uint8_t*>(base_ + DirectOff(bank_, (firstRow >> 3U) & 511U, firstRow & 7U)),
-                    reinterpret_cast<__gm__ uint8_t*>(src), scratch,
-                    NicBytes(slot),
-                    peer, qp, 6U, aclshmemx_defer_t(state));
-                if (n > 2U) {
-                    auto* buf = scratch + 2U * UB_ALIGN_SIZE;
-                    auto* cache = aclshmemi_roce_aggregate_cache(buf);
-                    const uint64_t dst = reinterpret_cast<uint64_t>(aclshmemi_remote_mr_addr(
-                        reinterpret_cast<__gm__ uint8_t*>(base_ + DirectOff(bank_, 0U, 0U)),
-                        aclshmemi_get_state()->heap_base, cache->remote_mr_base));
-                    Fence<HardEvent::S_V>(EVENT_ID5);
-                    asc_vf_call<FillDeferredWrites>(dim3(32), reinterpret_cast<__ubuf__ uint64_t*>(buf),
-                                                   tasks, n - 1U, cache->base_head, cache->sq_depth, src, dst);
-                    state.pending_count = n - 1U;
-                    Fence<HardEvent::V_S>(EVENT_ID5);
-                }
-            }
-        } else {
-            for (uint32_t j = 0; j + 1U < n; ++j) {
-                const uint32_t row = tasks[j];
-                aclshmemx_roce_qp_put_nbi(
-                    reinterpret_cast<__gm__ uint8_t*>(base_ + DirectOff(bank_, (row >> 3U) & 511U, row & 7U)),
-                    reinterpret_cast<__gm__ uint8_t*>(base_ + ExpertStageOff(bank_, sender, slot + j)),
-                    scratch,
-                    NicBytes(slot + j),
-                    peer, qp, 6U, aclshmemx_defer_t(state));
-            }
-        }
-        // Use the same credit and the existing staging completion fence.
-        // All stripes for this writer share one map and one ready signal.
-        const uint32_t mapWave = Previous ? SecondNicWave() : FirstNicWave();
+        const uint64_t packed = StagePacked(expert, start, n, sender);
+        const uint32_t wave = Later ? SecondNicWave() : FirstNicWave();
+        // Split writers own disjoint halves of the map. An empty half
+        // still clears its own fragment before publishing completion.
+        const uint32_t skip = Split ? (core_ & 1U) * 64U : 0U;
+        const uint32_t bytes = Split ? (skip ? 32U : 64U) : kNicMapBytes;
         Fence<HardEvent::S_MTE3>(EVENT_ID6);
-        if constexpr (Ordered) {
-            // Epoch and the low 32 tokens belong to writer 0. Writer 1
-            // writes only the high 32 tokens. No bitmap merge or extra copy.
-            const uint32_t skip = (core_ & 1U) * 64U;
-            DataCopy(Gm<uint64_t>(PeerUrmaBase(peer) + NicMapOff(bank_, mapWave, rank_) + skip, true),
-                     ub_[kNicMapUb + skip].ReinterpretCast<uint64_t>(), (skip ? 4U : 8U));
-        } else
-        DataCopy(Gm<uint64_t>(PeerUrmaBase(peer) + NicMapOff(bank_, mapWave, rank_), true),
-                 ub_[kNicMapUb].ReinterpretCast<uint64_t>(), kNicMapBytes / 8U);
-        Fence<HardEvent::MTE3_S>(EVENT_ID6);
-        if constexpr (!Previous && Ordered) {
-            if (n > 1U) {
-                firstHead_ = aclshmemi_roce_aggregate_cache(scratch + 2U*UB_ALIGN_SIZE)->base_head + n;
-            } else {
-                auto* info = aclshmemi_qp_info_fetch();
-                auto* sq = reinterpret_cast<__gm__ aclshmemi_rdma_sq_ctx*>(
-                    info->sq_ptr + (uint64_t(peer)*info->qp_num + qp)*sizeof(aclshmemi_rdma_sq_ctx));
-                firstHead_ = aclshmemi_hns_1825_read_u32_gm(sq->head_addr) + 1U;
-            }
+        DataCopy(Gm<uint64_t>(PeerUrmaBase(peer) + NicMapOff(bank_, wave, rank_) + skip, true),
+                 ub_[kNicMapUb + skip].ReinterpretCast<uint64_t>(), bytes / sizeof(uint64_t));
+
+        auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(ub_[Later ? kSecondNicUb : kNicUb].GetPhyAddr());
+        auto* rows = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr()) + start;
+        const uint64_t src = base_ + ExpertStageOff(bank_, sender, start);
+        const uint64_t dst = base_ + DirectOff(bank_, 0U, 0U);
+        aclshmemx_submit_state_t state{};
+        for (uint32_t j = 0; j + 1U < n; ++j) {
+            aclshmemx_roce_qp_put_nbi(
+                reinterpret_cast<__gm__ uint8_t*>(dst + uint64_t(rows[j] & 4095U) * kRowBytes),
+                reinterpret_cast<__gm__ uint8_t*>(src + uint64_t(j) * kRowBytes),
+                scratch, (packed >> j) & 1U ? WaveCodec::wireBytes : kRowBytes, peer, qp, 6U, aclshmemx_defer_t(state));
         }
-        const uint32_t last = tasks[n - 1U];
+        Fence<HardEvent::MTE3_S>(EVENT_ID6);
+        if (!n) return;
+        const uint32_t last = n - 1U;
         aclshmemx_roce_qp_put_nbi(
-            reinterpret_cast<__gm__ uint8_t*>(base_ + DirectOff(bank_, (last >> 3U) & 511U, last & 7U)),
-            reinterpret_cast<__gm__ uint8_t*>(base_ + ExpertStageOff(bank_, sender, slot + n - 1U)),
-            scratch,
-            NicBytes(slot + n - 1U),
-            peer, qp, 6U, aclshmemx_submit_t(state));
+            reinterpret_cast<__gm__ uint8_t*>(dst + uint64_t(rows[last] & 4095U) * kRowBytes),
+            reinterpret_cast<__gm__ uint8_t*>(src + uint64_t(last) * kRowBytes),
+            scratch, (packed >> last) & 1U ? WaveCodec::wireBytes : kRowBytes, peer, qp, 6U, aclshmemx_submit_t(state));
     }
-    template <bool Previous>
-    __aicore__ inline void FinishDirect(uint32_t peer, LocalTensor<uint64_t> marker)
+
+    __aicore__ inline void DrainRoce(uint32_t peer, uint32_t qp)
     {
-        auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(ub_[Previous ? kPreviousUb : kNicUb].GetPhyAddr());
-        aclshmemx_roce_qp_quiet(peer, DirectQp<Previous>(peer), scratch, 6U);
-        // Only the terminal CQE releases this wave. Never infer RoCE
-        // completion from the marker on an unrelated URMA queue.
-        const uint32_t wave = Previous ? SecondNicWave() : FirstNicWave();
-        WriteMarker(marker, PeerUrmaBase(peer) + WaveDirectOff(bank_, rank_, wave), epoch_);
+        auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(ub_[kDrainUb].GetPhyAddr());
+        aclshmemx_roce_qp_quiet(peer, qp, scratch, 6U);
     }
+
     uint64_t expertBase_;
     uint32_t entryRows_;
     bool selfIndex_;
@@ -725,7 +628,7 @@ private:
         if (selfIndex_ && FmTailProducer(core_)) {
             PrepareDirect();
         } else if (core_ >= 42U) {
-            RunStage0Stager(expert, destinations, rowLimit);
+            RunStage0Stager(expert, rowLimit);
         } else if (core_ < 7U || core_ == 9U) {
             RunStage0Sender(expert, destinations, rowLimit);
         } else if (core_ == 7U) {
@@ -984,40 +887,8 @@ private:
             CopyMeshWave<true, 2U>(expertGm, lhead[b], lhead[b] + lcount[b], base_, w);
         }
     }
-    // One producer per RoCE SQ. Source staging slots are private to the
-    // producer. The target always uses the original token and top-k position.
-    template <bool Later>
-    __aicore__ inline void PostSlice(GlobalTensor<uint16_t>& expert, uint32_t peer, uint32_t sender,
-                                     uint32_t start, uint32_t n)
+    __aicore__ inline void PublishSlice(uint32_t peer, uint32_t wave, LocalTensor<uint64_t> marker)
     {
-        if (n) {
-            StagePacked(expert, start, n, sender);
-            PostDirect<Later, true>(peer, sender, start, n, start);
-        } else {
-            // A selected wave can have one empty half. Clear just its own
-            // format fragment before publishing the empty completion.
-            const uint32_t skip = (core_ & 1U) * 64U;
-            auto map = ub_[kNicMapUb + skip].ReinterpretCast<uint64_t>();
-            if (!skip) map.SetValue(0U, epoch_);
-            for (uint32_t j = 0; j < 4U; ++j) map.SetValue((skip ? 0U : 4U)+j, 0ULL);
-            Fence<HardEvent::S_MTE3>(EVENT_ID6);
-            DataCopy(Gm<uint64_t>(PeerUrmaBase(peer) + NicMapOff(bank_, Later ? kSecondNic : 3,
-                     rank_) + skip, true), map, skip ? 4U : 8U);
-            Fence<HardEvent::MTE3_S>(EVENT_ID6);
-        }
-    }
-    template <bool Later>
-    __aicore__ inline void RetireSlice(uint32_t peer, uint32_t qp, uint32_t n, LocalTensor<uint64_t> marker)
-    {
-        if (n) {
-            if constexpr (Later) {
-                auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(ub_[kNicUb].GetPhyAddr());
-                aclshmemx_roce_qp_quiet(peer, qp, scratch, 6U);
-            } else {
-                CompleteFirst(peer, qp);
-            }
-        }
-        const uint32_t wave = Later ? kSecondNic : 3;
         const uint64_t flags = PeerUrmaBase(peer) + WaveDirectOff(bank_, 0U, wave);
         const uint32_t line = core_ & 1U ? 8U + (rank_ & 3U) : rank_ & 7U;
         WriteMarker(marker, flags + kLine * line, core_ & 1U ? epoch_ : ~epoch_);
@@ -1035,51 +906,38 @@ private:
         const uint32_t qp = SliceQp(peer);
         GlobalTensor<uint16_t> expert;
         expert.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
-        PostSlice<false>(expert, peer, sender, offset & 65535U, n3);
-        if (second) PostSlice<true>(expert, peer, sender, kWaveTokens + (offset >> 16U), n6);
-        RetireSlice<false>(peer, qp, n3, marker);
-        if (second) RetireSlice<true>(peer, qp, n6, marker);
+        PostDirect<false, true>(expert, peer, qp, sender, offset & 65535U, n3);
+        if (second) PostDirect<true, true>(expert, peer, qp, sender, kWaveTokens + (offset >> 16U), n6);
+        // The public RoCE API drains the whole SQ. Submit both waves in
+        // order before waiting, then publish the two independent markers.
+        if (n3 || n6) DrainRoce(peer, qp);
+        PublishSlice(peer, FirstNicWave(), marker);
+        if (second) PublishSlice(peer, SecondNicWave(), marker);
     }
-    template <bool Second>
-    __aicore__ inline void RunOffload(GM_ADDR expertAddr, uint32_t sender, LocalTensor<uint64_t> marker,
-                                      GM_ADDR routes, uint32_t rowLimit)
+
+    template<bool Second>
+    __aicore__ inline void RunOffload(GM_ADDR expertAddr, uint32_t sender, LocalTensor<uint64_t> marker)
     {
         const uint32_t peer = PeerForSender(sender);
-        uint32_t start, n;
-        if (LocalScanFits(rowLimit)) {
-            WaitFlag<HardEvent::V_S>(EVENT_ID6);
-            auto sizes = ub_[kSizesUb].ReinterpretCast<uint32_t>();
-            const uint32_t totals = sizes.GetValue(0U);
-            start = Second ? kWaveTokens : 0U;
-            n = sizes.GetValue(1U);
-            if ((totals & 65535U) > kStageRingRows || !OffloadFirst(peer, totals >> 16U)) return;
-            if constexpr (Second) {
-                if (!OffloadPrevious(peer, n)) return;
-            }
-        } else {
-            const uint32_t totals = WaitClosCounts(peer);
-            const uint32_t relay = totals >> 16U;
-            if (relay + (totals & 65535U) > kStageRingRows) return;
-            uint16_t head[2U * kMaxWaves], count[2U * kMaxWaves];
-            CollectOwnerBuckets(peer, 1U, head, count, relay);
-            const uint32_t first = 2U * FirstNicWave() + 1U;
-            if (!OffloadFirst(peer, count[first])) return;
-            const uint32_t b = Second ? 2U * SecondNicWave() + 1U : first;
-            start = head[b];
-            n = count[b];
-            if constexpr (Second) {
-                if (!OffloadPrevious(peer, n)) return;
-            }
+        const uint32_t totals = WaitClosCounts(peer);
+        const uint32_t relay = totals >> 16U;
+        if (relay + (totals & 65535U) > kStageRingRows) return;
+        uint16_t head[2U * kMaxWaves], count[2U * kMaxWaves];
+        CollectOwnerBuckets(peer, 1U, head, count, relay);
+        if (!OffloadFirst(peer, count[2U * FirstNicWave() + 1U])) return;
+        const uint32_t wave = Second ? SecondNicWave() : FirstNicWave();
+        const uint32_t b = 2U * wave + 1U;
+        if constexpr (Second) {
+            if (!OffloadPrevious(peer, count[b])) return;
         }
         GlobalTensor<uint16_t> expert;
         expert.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
-        // RoCE has its own scratch. Only doorbell submission consumes the
-        // staged GM payload, so deferred descriptor construction can overlap.
-        StagePacked(expert, start, n, sender);
-        PostDirect<Second>(peer, sender, start, n, start);
-        FinishDirect<Second>(peer, marker);
+        const uint32_t qp = DirectQp<Second>(peer);
+        PostDirect<Second, false>(expert, peer, qp, sender, head[b], count[b]);
+        DrainRoce(peer, qp);
+        WriteMarker(marker, PeerUrmaBase(peer) + WaveDirectOff(bank_, rank_, wave), epoch_);
     }
-    __aicore__ inline void RunStage0Stager(GM_ADDR expertAddr, GM_ADDR routes, uint32_t rowLimit)
+    __aicore__ inline void RunStage0Stager(GM_ADDR expertAddr, uint32_t rowLimit)
     {
         const uint32_t idx = core_ - 42U;
         const uint32_t senderCore = idx >> 1U;
@@ -1096,8 +954,8 @@ private:
                 return;
             }
             // Oversized expert tables retain the existing directory path.
-            if (myPhase) RunOffload<false>(expertAddr, senderCore, m, routes, rowLimit);
-            else RunOffload<true>(expertAddr, senderCore, m, routes, rowLimit);
+            if (myPhase) RunOffload<false>(expertAddr, senderCore, m);
+            else RunOffload<true>(expertAddr, senderCore, m);
         }
     }
     static constexpr uint32_t kDirectMapUb = kSkewUb + kCodecSlots * kCodecSlotBytes;
