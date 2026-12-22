@@ -398,12 +398,13 @@ class Kernel : private Mailbox {
     }
     // The stager has finished partitioning before it uses this scratch.
     static constexpr uint32_t kNicUb = kSkewUb;
-    static constexpr uint32_t kNicWorkspace = 64U + kWaveTokens * 128U;
+    static constexpr uint32_t kNicBatch = kWaveTokens + 2U; // payload, format map, ready
+    static constexpr uint32_t kNicWorkspace = 64U + kNicBatch * 128U;
     // The two submits share one QP but cannot reuse workspace until Quiet.
     static constexpr uint32_t kSecondNicUb = (kNicUb + kNicWorkspace + 511U) & ~511U;
     static constexpr uint32_t kDrainUb = kSecondNicUb + kNicWorkspace;
     static_assert(kDrainUb + 128U <= kUbBytes - 512U);
-    static_assert(kWaveTokens <= ACLSHMEM_ROCE_QP_AGGREGATE_MAX_OPS);
+    static_assert(kNicBatch <= ACLSHMEM_ROCE_QP_AGGREGATE_MAX_OPS);
     // The stager and sender both have this owner's counts. Keep empty and
     // unusually dense waves on URMA, including their ready notifications.
     __aicore__ inline uint32_t SecondNicWave() const
@@ -433,7 +434,10 @@ class Kernel : private Mailbox {
     static constexpr uint32_t kNicMapUb = kPayloadUb + kCodecSlots * kCodecSlotBytes;
     static constexpr uint32_t kNicMapBytes = 96U;
     static constexpr uint64_t kNicMapCtrl = 384U * 1024U;
-    static_assert(kNicMapUb + kNicMapBytes <= kRouteTileUb);
+    static constexpr uint32_t kNicControlBytes = kNicMapBytes + kLine;
+    static constexpr uint32_t kNicWriters = 8U;
+    static constexpr uint64_t kNicControl = kControlOffset + 408U * 1024U;
+    static_assert(kNicMapUb + kNicControlBytes <= kRouteTileUb);
     // A fixed stride across both policies. Slots 0..3 are indexed by
     // remote quad lane, 4..6 by the unique same-quad sender rotation.
     static constexpr uint32_t kMapStride = 7U;
@@ -441,7 +445,7 @@ class Kernel : private Mailbox {
     // A separate pair of map banks. Members and DIRECT can have the same
     // token and K on different owners and both can be live at the same time.
 
-    static_assert(kControlOffset + kNicMapCtrl + 4U * kMaxWaves * kMapStride * kNicMapBytes <= kScanDataOffset);
+    static_assert(kControlOffset + kNicMapCtrl + 4U * kMaxWaves * kMapStride * kNicMapBytes <= kNicControl);
     static constexpr uint32_t kRelayFirst = 3U;
     __aicore__ static constexpr bool PackRelay(uint32_t w)
     {
@@ -510,32 +514,44 @@ class Kernel : private Mailbox {
     {
         const uint64_t packed = StagePacked(expert, start, n, sender);
         const uint32_t wave = Later ? SecondNicWave() : FirstNicWave();
-        // Split writers own disjoint halves of the map. An empty half
-        // still clears its own fragment before publishing completion.
-        const uint32_t skip = Split ? (core_ & 1U) * 64U : 0U;
-        const uint32_t bytes = Split ? (skip ? 32U : 64U) : kNicMapBytes;
+        // The first writer owns the epoch and low 32 tokens, the second
+        // owns the high 32 tokens. Even an empty half publishes its zero map.
+        const bool high = Split && (core_ & 1U);
+        const uint32_t skip = high ? 64U : 0U;
+        const uint32_t bytes = Split ? (high ? 32U : 64U) : kNicMapBytes;
+        const uint32_t line = high ? 8U + (rank_ & 3U) : (rank_ & 7U);
+        const uint64_t ready = Split && !high ? ~epoch_ : epoch_;
+        // Each writer keeps both wave sources immutable until its SQ drains.
+        const uint32_t writer = core_ - (kCores - kNicWriters);
+        const uint64_t ctrl = base_ + kNicControl +
+            ((bank_ * 2U + uint32_t(Later)) * kNicWriters + writer) * kNicControlBytes;
+        auto fragment = ub_[kNicMapUb + skip].ReinterpretCast<uint64_t>();
+#pragma unroll
+        for (uint32_t j = 0; j < kLine / sizeof(uint64_t); ++j)
+            fragment.SetValue(bytes / sizeof(uint64_t) + j, ready);
         Fence<HardEvent::S_MTE3>(EVENT_ID6);
-        DataCopy(Gm<uint64_t>(PeerUrmaBase(peer) + NicMapOff(bank_, wave, rank_) + skip, true),
-                 ub_[kNicMapUb + skip].ReinterpretCast<uint64_t>(), bytes / sizeof(uint64_t));
+        DataCopy(Gm<uint64_t>(ctrl, true), fragment, (bytes + kLine) / sizeof(uint64_t));
 
         auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(ub_[Later ? kSecondNicUb : kNicUb].GetPhyAddr());
         auto* rows = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr()) + start;
         const uint64_t src = base_ + ExpertStageOff(bank_, sender, start);
         const uint64_t dst = base_ + DirectOff(bank_, 0U, 0U);
         aclshmemx_submit_state_t state{};
-        for (uint32_t j = 0; j + 1U < n; ++j) {
+        for (uint32_t j = 0; j < n; ++j) {
             aclshmemx_roce_qp_put_nbi(
                 reinterpret_cast<__gm__ uint8_t*>(dst + uint64_t(rows[j] & 4095U) * kRowBytes),
                 reinterpret_cast<__gm__ uint8_t*>(src + uint64_t(j) * kRowBytes),
                 scratch, (packed >> j) & 1U ? WaveCodec::wireBytes : kRowBytes, peer, qp, 6U, aclshmemx_defer_t(state));
         }
-        Fence<HardEvent::MTE3_S>(EVENT_ID6);
-        if (!n) return;
-        const uint32_t last = n - 1U;
         aclshmemx_roce_qp_put_nbi(
-            reinterpret_cast<__gm__ uint8_t*>(dst + uint64_t(rows[last] & 4095U) * kRowBytes),
-            reinterpret_cast<__gm__ uint8_t*>(src + uint64_t(last) * kRowBytes),
-            scratch, (packed >> last) & 1U ? WaveCodec::wireBytes : kRowBytes, peer, qp, 6U, aclshmemx_submit_t(state));
+            reinterpret_cast<__gm__ uint8_t*>(base_ + NicMapOff(bank_, wave, rank_) + skip),
+            reinterpret_cast<__gm__ uint8_t*>(ctrl), scratch, bytes, peer, qp, 6U, aclshmemx_defer_t(state));
+        // Requires ordered HNS 1825 writes across addresses on this SQ. Publish
+        // ready last on that same SQ, after all local source stores complete.
+        Fence<HardEvent::MTE3_S>(EVENT_ID6);
+        aclshmemx_roce_qp_put_nbi(
+            reinterpret_cast<__gm__ uint8_t*>(base_ + WaveDirectOff(bank_, 0U, wave) + line * kLine),
+            reinterpret_cast<__gm__ uint8_t*>(ctrl + bytes), scratch, kLine, peer, qp, 6U, aclshmemx_submit_t(state));
     }
 
     __aicore__ inline void DrainRoce(uint32_t peer, uint32_t qp)
@@ -887,13 +903,7 @@ private:
             CopyMeshWave<true, 2U>(expertGm, lhead[b], lhead[b] + lcount[b], base_, w);
         }
     }
-    __aicore__ inline void PublishSlice(uint32_t peer, uint32_t wave, LocalTensor<uint64_t> marker)
-    {
-        const uint64_t flags = PeerUrmaBase(peer) + WaveDirectOff(bank_, 0U, wave);
-        const uint32_t line = core_ & 1U ? 8U + (rank_ & 3U) : rank_ & 7U;
-        WriteMarker(marker, flags + kLine * line, core_ & 1U ? epoch_ : ~epoch_);
-    }
-    __aicore__ inline void OrderedRoce(GM_ADDR expertAddr, uint32_t sender, LocalTensor<uint64_t> marker)
+    __aicore__ inline void OrderedRoce(GM_ADDR expertAddr, uint32_t sender)
     {
         const uint32_t peer = PeerForSender(sender);
         WaitFlag<HardEvent::V_S>(EVENT_ID6);
@@ -908,15 +918,11 @@ private:
         expert.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
         PostDirect<false, true>(expert, peer, qp, sender, offset & 65535U, n3);
         if (second) PostDirect<true, true>(expert, peer, qp, sender, kWaveTokens + (offset >> 16U), n6);
-        // The public RoCE API drains the whole SQ. Submit both waves in
-        // order before waiting, then publish the two independent markers.
-        if (n3 || n6) DrainRoce(peer, qp);
-        PublishSlice(peer, FirstNicWave(), marker);
-        if (second) PublishSlice(peer, SecondNicWave(), marker);
+        DrainRoce(peer, qp);
     }
 
     template<bool Second>
-    __aicore__ inline void RunOffload(GM_ADDR expertAddr, uint32_t sender, LocalTensor<uint64_t> marker)
+    __aicore__ inline void RunOffload(GM_ADDR expertAddr, uint32_t sender)
     {
         const uint32_t peer = PeerForSender(sender);
         const uint32_t totals = WaitClosCounts(peer);
@@ -935,14 +941,12 @@ private:
         const uint32_t qp = DirectQp<Second>(peer);
         PostDirect<Second, false>(expert, peer, qp, sender, head[b], count[b]);
         DrainRoce(peer, qp);
-        WriteMarker(marker, PeerUrmaBase(peer) + WaveDirectOff(bank_, rank_, wave), epoch_);
     }
     __aicore__ inline void RunStage0Stager(GM_ADDR expertAddr, uint32_t rowLimit)
     {
         const uint32_t idx = core_ - 42U;
         const uint32_t senderCore = idx >> 1U;
         const uint32_t myPhase = idx & 1U; // 0 = Relay buckets, 1 = Direct buckets
-        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
         if (core_ == 42U) {
             if (selfIndex_) return;
             // Odd self-DIRECT waves still use this core's private count snapshot.
@@ -950,12 +954,12 @@ private:
             CopyOddLocalWaves(expertAddr);
         } else if (RoceWriter(core_)) {
             if (LocalScanFits(rowLimit)) {
-                OrderedRoce(expertAddr, senderCore, m);
+                OrderedRoce(expertAddr, senderCore);
                 return;
             }
             // Oversized expert tables retain the existing directory path.
-            if (myPhase) RunOffload<false>(expertAddr, senderCore, m);
-            else RunOffload<true>(expertAddr, senderCore, m);
+            if (myPhase) RunOffload<false>(expertAddr, senderCore);
+            else RunOffload<true>(expertAddr, senderCore);
         }
     }
     static constexpr uint32_t kDirectMapUb = kSkewUb + kCodecSlots * kCodecSlotBytes;
@@ -982,7 +986,7 @@ private:
     static_assert(kDirectMapUb + kSupplyMap + kLine + kWaveTokens * kLine <= kUbBytes - 512U);
     // Private producer/owner lines in the gap after the four format planes.
     static constexpr uint64_t kFmDone = kControlOffset + 416U * 1024U;
-    static_assert(kControlOffset + kNicMapCtrl + 4U*kMaxWaves*kMapStride*kNicMapBytes <= kFmDone);
+    static_assert(kNicControl + 2U * 2U * kNicWriters * kNicControlBytes <= kFmDone);
     // Joined receive planes occupy the old helper arena. Give each native
     // bucket a fixed source slot in its SQ owner's bank after both NIC spans.
     // A bucket with more than 64 rows always reads raw expert GM.
