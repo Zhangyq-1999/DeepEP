@@ -212,11 +212,10 @@ __simd_callee__ inline void DecodeFoldTwo128(__ubuf__ float* accum, vector_uint8
     asc_storealign_intlv(reinterpret_cast<__ubuf__ uint32_t*>(accum),
                          reinterpret_cast<vector_uint32_t&>(even), reinterpret_cast<vector_uint32_t&>(odd));
 }
-template<bool PackedA, bool PackedB>
+template<bool PackedA, bool PackedB, bool First = false>
 __simd_vf__ inline void DecodeAddPair(__ubuf__ uint8_t* a, __ubuf__ uint8_t* b, __ubuf__ float* accum,
                                       float wa, float wb)
 {
-    constexpr bool First = false;
     const auto bytes = asc_create_mask_b8(PAT_ALL);
     const auto all = asc_create_mask_b32(PAT_ALL);
     vector_float weightA, weightB;
@@ -248,6 +247,61 @@ __simd_vf__ inline void DecodeAddPair(__ubuf__ uint8_t* a, __ubuf__ uint8_t* b, 
         }
         DecodeFoldTwo128<First>(accum + col, aLeft, bLeft, weightA, weightB);
         DecodeFoldTwo128<First>(accum + col + 128U, aRight, bRight, weightA, weightB);
+    }
+}
+// Keep the final multiply, subtotal addition and BF16 rounding in registers.
+template<bool WithDirect>
+__simd_callee__ inline void Finish128(__ubuf__ float* sum, __ubuf__ uint16_t* out,
+                                       vector_uint8_t direct, vector_uint8_t subtotal,
+                                       vector_float weight, vector_bool oddLane)
+{
+    vector_float even, odd;
+    asc_loadalign_deintlv(even, odd, sum);
+    if constexpr (WithDirect)
+        AddBF16x128<false>(even, odd, reinterpret_cast<vector_bfloat16_t&>(direct), weight);
+    vector_float unit;
+    asc_duplicate_scalar(unit, 1.0f, asc_create_mask_b32(PAT_ALL));
+    AddBF16x128<false>(even, odd, reinterpret_cast<vector_bfloat16_t&>(subtotal), unit);
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    auto lo = asc_float2bfloat16_rn_sat(even, all, ASC_POSITION_EVEN);
+    auto hi = asc_float2bfloat16_rn_sat(odd, all, ASC_POSITION_ODD);
+    const auto rounded = asc_select(reinterpret_cast<vector_uint16_t&>(hi),
+                                    reinterpret_cast<vector_uint16_t&>(lo), oddLane);
+    asc_storealign(out, rounded, asc_create_mask_b16(PAT_ALL));
+}
+template<bool WithDirect, bool PackedDirect>
+__simd_vf__ inline void FinishPacked(__ubuf__ uint8_t* subtotal, __ubuf__ float* sum,
+                                     __ubuf__ uint16_t* out, __ubuf__ uint8_t* direct, float factor)
+{
+    const auto bytes = asc_create_mask_b8(PAT_ALL);
+    const auto halfs = asc_create_mask_b16(PAT_ALL);
+    auto laneBits = asc_duplicate_scalar(uint32_t(0xffffU));
+    const auto oddLane = asc_eq_scalar(reinterpret_cast<vector_uint16_t&>(laneBits), uint16_t(0), halfs);
+    vector_float weight;
+    asc_duplicate_scalar(weight, factor, asc_create_mask_b32(PAT_ALL));
+    vector_uint8_t p0, p1, p2, d0, d1, d2, sign, zero;
+    asc_duplicate_scalar(sign, uint8_t(128), bytes);
+    asc_duplicate_scalar(zero, uint8_t(0), bytes);
+    LoadPalette(subtotal, p0, p1, p2);
+    const auto p3 = asc_duplicate_scalar(uint8_t(reinterpret_cast<__ubuf__ uint32_t*>(subtotal + 5632U)[0] >> 24U));
+    vector_uint8_t d3 = zero;
+    if constexpr (PackedDirect) {
+        LoadPalette(direct, d0, d1, d2);
+        d3 = asc_duplicate_scalar(uint8_t(reinterpret_cast<__ubuf__ uint32_t*>(direct + 5632U)[0] >> 24U));
+    }
+    uint32_t ds = 0U, ss = 0U;
+    for (uint16_t g = 0; g < 16; ++g) {
+        const uint32_t col = 256U * g;
+        vector_uint8_t left, right, dl = zero, dr = zero;
+        if constexpr (PackedDirect) {
+            DecodePacked256(direct, g, ds, d0, d1, d2, sign, zero, d3, dl, dr);
+        } else if constexpr (WithDirect) {
+            asc_loadalign(dl, direct + 2U * col);
+            asc_loadalign(dr, direct + 2U * col + 256U);
+        }
+        DecodePacked256(subtotal, g, ss, p0, p1, p2, sign, zero, p3, left, right);
+        Finish128<WithDirect>(sum + col, out + col, dl, left, weight, oddLane);
+        Finish128<WithDirect>(sum + col + 128U, out + col + 128U, dr, right, weight, oddLane);
     }
 }
 } // namespace UbxCombine::WaveCodec

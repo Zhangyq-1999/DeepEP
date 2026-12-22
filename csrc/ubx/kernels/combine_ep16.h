@@ -88,22 +88,27 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
     const uint32_t low = bounds.GetValue(0U), high = bounds.GetValue(8U);
     if (high > pitch || own > bs) { Trap(); return; }
 
-    const auto transport = Pair8Layout::SelectTransport(low, high, packed, network);
+    const auto transport = Pair8Layout::SelectTransport(high, packed, network);
     switch (transport) {
 #ifdef EP16_NETWORK
         case Pair8Layout::Transport::Network: {
             const uint64_t prev = epoch.GetValue(0U);
             UbxTransport::Sync<HardEvent::S_MTE2>(7);
             Pair8Urma::Kernel wave(prev, rows);
-            wave.Run(comm, expert, destinations, ids, weights, output, own, peer, rowLimit);
+            wave.Run(comm, expert, destinations, ids, weights, output, own, peer, high, rowLimit);
             break;
         }
 #endif
 #ifdef EP16_PACKED
         case Pair8Layout::Transport::Packed: {
             UbxTransport::Sync<HardEvent::S_MTE2>(7);
-            Pair8Codec::CodecKernel codec;
-            codec.Run(comm, expert, destinations, ids, output, own, peer, high, rows, weights, EP16_EXPERTS);
+            if (high > Pair8Codec::tailFirst) {
+                Pair8Codec::CodecKernel<true> codec;
+                codec.Run(comm, expert, destinations, ids, output, own, peer, high, rows, weights, EP16_EXPERTS);
+            } else {
+                Pair8Codec::CodecKernel<false> codec;
+                codec.Run(comm, expert, destinations, ids, output, own, peer, high, rows, weights, EP16_EXPERTS);
+            }
             break;
         }
 #endif

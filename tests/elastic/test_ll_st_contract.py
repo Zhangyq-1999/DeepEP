@@ -323,19 +323,31 @@ int main() {
     for (uint32_t high = 0; high <= 512; ++high) {
         using T = Mem::Transport;
         const T expected = high <= 16 ? T::Raw : high <= 384 ? T::Packed : T::Network;
-        assert(Mem::SelectTransport(high, high, true, true) == expected);
-        assert(Mem::SelectTransport(high, high, false, false) == T::Raw);
-        for (uint32_t low = 0; low < high; ++low)
-            assert(Mem::SelectTransport(low, high, true, true) == T::Raw);
+        assert(Mem::SelectTransport(high, true, true) == expected);
+        assert(Mem::SelectTransport(high, false, false) == T::Raw);
+        assert(Mem::SelectTransport(high, true, false) == (high <= 16 ? T::Raw : T::Packed));
+        unsigned route_rows = 0, return_rows = 0;
+        for (uint32_t r = 0; r < U::kReducers; ++r) {
+            const unsigned n = U::RouteRows(high, r);
+            assert(n <= 16 && r + n * U::kReducers >= high);
+            if (n) assert(r + (n - 1) * U::kReducers < high);
+            route_rows += n;
+        }
+        for (uint32_t w = 0; w < U::kMaxWaves; ++w) {
+            const unsigned n = U::WaveRows(high, w);
+            assert(n <= U::kWaveTokens && (n > 0) == (w < Mem::WaveCount(high)));
+            return_rows += n;
+        }
+        assert(route_rows == high && return_rows == high);
     }
-    for (unsigned bs = 385; bs <= 512; ++bs) {
+    for (unsigned bs = 0; bs <= 512; ++bs) {
         const auto waves = Mem::WaveCount(bs);
         // D3 may trail D4, D5 or both. Every wave must still be consumed once.
         for (unsigned bypass = 0; bypass <= 2; ++bypass) {
             U::FinalCursor cursor;
             unsigned consumed = 0, w = 0;
             while (w < waves) {
-                if (w == 3 && cursor.next < 4 + bypass) cursor.Miss(w, waves);
+                if (w == 3 && cursor.next < waves && cursor.next < 4 + bypass) cursor.Miss(w, waves);
                 assert(!(consumed & (1U << w)));
                 consumed |= 1U << w;
                 const auto next = cursor.Following(w);
@@ -413,8 +425,13 @@ int main() {
     control.push_back({A::WaveStage1Off(0U, 0U), A::WaveStage1Off(1U, 7U) + U::kLine});
     control.push_back({A::PartialDoneOff(0U, 0U, 0U), A::PartialDoneOff(1U, 31U, 7U) + U::kLine});
     control.push_back({A::PartialWaveReadyOff(0U, 0U), A::PartialWaveReadyOff(1U, 7U) + U::kLine});
-    control.push_back({A::WaveRelayReadyOff(0U, 0U, 0U), A::WaveRelayReadyOff(1U, 7U, 15U) + U::kLine});
-    control.push_back({A::WaveFinalReadyOff(0U, 0U, 0U), A::WaveFinalReadyOff(1U, 7U, 15U) + U::kLine});
+    control.push_back({A::WaveRelayReadyOff(0U, 0U, 0U), A::WaveRelayReadyOff(1U, 7U, 31U) + U::kLine});
+    for (uint32_t b : {0U, 1U})
+        for (uint32_t r = 0U; r < U::kReducers; ++r)
+            for (uint32_t w = 0U; w < U::kMaxWaves; ++w) {
+                const auto direct = A::WaveFinalReadyOff(b, w, r);
+                control.push_back({direct - U::kLine, direct + U::kLine});
+            }
     control.push_back({A::StageReadyOff(0U, 0U, 0U), A::StageReadyOff(1U, 6U, 15U) + U::kLine});
     control.push_back({A::ScanMetaOff(0U, 0U), A::ScanMetaOff(1U, 31U) + 64U});
     control.push_back({A::StageW0ProgOff(0U, 0U), A::StageW0ProgOff(1U, 6U) + U::kLine});

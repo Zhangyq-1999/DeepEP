@@ -17,11 +17,11 @@ __aicore__ inline constexpr uint32_t WaveCount(uint32_t tokens)
 
 enum class Transport { Raw, Packed, Network };
 
-// low/high come from a single device-resident vector shared by every rank.
+// The largest valid source determines the schedule on every rank.
 // Neither local output capacity nor the number of expert rows selects a wire format.
-__aicore__ inline constexpr Transport SelectTransport(uint32_t low, uint32_t high, bool packed, bool network)
+__aicore__ inline constexpr Transport SelectTransport(uint32_t high, bool packed, bool network)
 {
-    if (!packed || low != high || high <= 16U) return Transport::Raw;
+    if (!packed || high <= 16U) return Transport::Raw;
     if (network && high > 384U) return Transport::Network;
     return Transport::Packed;
 }

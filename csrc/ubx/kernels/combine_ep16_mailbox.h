@@ -60,7 +60,7 @@ constexpr uint64_t kStageW0ProgCtrl = 339968ULL;
 // polls of different replicas then address different 512-byte regions.
 constexpr uint64_t kReplicaStride = 2ULL * kMaxWaves * kLine;
 static_assert(kWaveRelayReadyCtrl + kReducers * kReplicaStride <= kWaveFinalReadyCtrl);
-static_assert(kWaveFinalReadyCtrl + kReducers * kReplicaStride <= kStageReadyCtrl);
+static_assert(kWaveFinalReadyCtrl + 2ULL * kReducers * kReplicaStride <= kStageReadyCtrl);
 constexpr uint32_t kUbBytes = 192U * 1024U;
 constexpr uint32_t kFinalBanks = 2U;
 static_assert(kWaveTokens == 2U * kReducers && 2U % kFinalBanks == 0U);
@@ -106,6 +106,18 @@ struct FinalCursor {
         }
     }
 };
+
+__aicore__ inline constexpr uint16_t RouteRows(uint32_t length, uint32_t lane)
+{
+    return (length + kReducers - 1U - lane) / kReducers;
+}
+
+__aicore__ inline constexpr uint32_t WaveRows(uint32_t length, uint32_t wave)
+{
+    const uint32_t first = wave * kWaveTokens;
+    if (length <= first) return 0U;
+    return length - first < kWaveTokens ? length - first : kWaveTokens;
+}
 
 struct Mailbox {
     __aicore__ static constexpr uint64_t DirectOff(uint32_t bank, uint32_t t, uint32_t k)
@@ -161,7 +173,9 @@ struct Mailbox {
     }
     __aicore__ static constexpr uint64_t WaveFinalReadyOff(uint32_t b, uint32_t w, uint32_t rep)
     {
-        return kControlOffset + kWaveFinalReadyCtrl + rep * kReplicaStride + (uint64_t(b) * kMaxWaves + w) * kLine;
+        // Adjacent subtotal and DIRECT lines can be sampled in one DMA.
+        return kControlOffset + kWaveFinalReadyCtrl + (uint64_t(b) * kReducers + rep) * kReplicaStride +
+               (2U * w + 1U) * kLine;
     }
     __aicore__ static constexpr uint64_t StageReadyOff(uint32_t b, uint32_t senderCore, uint32_t bucket)
     {

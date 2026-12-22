@@ -53,6 +53,7 @@ __simd_vf__ inline void ReadyRows(__ubuf__ uint32_t* result, __ubuf__ uint32_t* 
 
 // With a two-slot queue, both rows are resident. Preserve the original FP32
 // addition order, including the subtotal calculated before these two rows.
+template<bool First = false>
 __simd_vf__ inline void AddTwo(__ubuf__ float* accum, __ubuf__ Element* a, __ubuf__ Element* b,
                                float wa, float wb)
 {
@@ -61,7 +62,8 @@ __simd_vf__ inline void AddTwo(__ubuf__ float* accum, __ubuf__ Element* a, __ubu
         const uint32_t offset = uint32_t(i) * 64U;
         VectorElement av, bv;
         vector_float sum, x, y, wx, wy, first, total;
-        asc_loadalign(sum, accum + offset);
+        if constexpr (First) asc_duplicate_scalar(sum, 0.0f, all);
+        else asc_loadalign(sum, accum + offset);
         asc_loadalign_unpack(av, a + offset);
         asc_loadalign_unpack(bv, b + offset);
         ToFloat(x, av, all);

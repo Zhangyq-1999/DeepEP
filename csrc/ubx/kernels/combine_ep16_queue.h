@@ -97,11 +97,19 @@ __simt_vf__ __launch_bounds__(32) inline void FinishJoined(
     }
     if (!lane) bitmap[16U] = fits ? n : 0U;
 }
+__simt_vf__ __launch_bounds__(32) inline void ReplicateSubtotal(
+    __ubuf__ uint64_t* lines, uint64_t epoch, uint64_t raw)
+{
+    const uint32_t start = 4U * threadIdx.x;
+    lines[start] = epoch;
+    lines[start + 1U] = raw;
+    lines[start + 2U] = lines[start + 3U] = 0ULL;
+}
 // One warp per writer. Prefix popcount reconstructs the ordinal of each
 // short row in slot order. RoCE keeps the old inbox and only sets bit 15.
 __simt_vf__ __launch_bounds__(256) inline void FoldJoined(
     __ubuf__ uint16_t* keys, __ubuf__ uint64_t* lines, __ubuf__ const uint64_t* maps,
-    uint64_t epoch, uint64_t raw)
+    uint64_t epoch)
 {
     constexpr uint32_t writers = 7U;
     const uint32_t tid = threadIdx.x, writer = tid >> 5U, lane = tid & 31U;
@@ -129,13 +137,12 @@ __simt_vf__ __launch_bounds__(256) inline void FoldJoined(
     asc_syncthreads();
     if (tid >= kReducers) return;
     // Each reducer still polls exactly one 32 B line. Two tokens x eight
-    // indices, one high bit and one compression bit per slot, two raw bits.
+    // indices, one high bit and one compression bit per slot.
     auto* line = lines + tid*4U;
     uint64_t flags = 0U;
 #pragma unroll
     for (uint32_t halfId = 0U; halfId < 2U; ++halfId) {
         const uint32_t t = tid + halfId*kReducers;
-        flags |= ((raw >> t) & 1ULL) << (32U + halfId);
         uint64_t bytes = 0U;
 #pragma unroll
         for (uint32_t k = 0U; k < kSlots; ++k) {
@@ -195,10 +202,7 @@ __simt_vf__ __launch_bounds__(32) inline void PatchExpertRows(
 __simt_vf__ __launch_bounds__(32) inline void BuildReturnWave(
     __ubuf__ uint64_t* out, __ubuf__ const uint64_t* header, __ubuf__ const uint64_t* marker,
     __ubuf__ const uint32_t* plan, __ubuf__ uint32_t* stats, uint64_t src, uint64_t dst,
-    uint64_t ready, uint32_t n,
-      uint32_t owner,
-      uint64_t maskLine,
-      uint32_t plain, uint64_t packedDelta)
+    uint64_t ready, uint32_t n, uint32_t owner, uint64_t maskLine, uint64_t packedDelta)
 {
     const uint32_t lane = threadIdx.x;
     const uint32_t i = 2U * lane;
@@ -214,18 +218,16 @@ __simt_vf__ __launch_bounds__(32) inline void BuildReturnWave(
     const uint32_t odd = asc_ballot(b);
     const uint32_t prior = (1U << lane) - 1U;
     const uint32_t active = __popc(even) + __popc(odd);
-    const uint32_t pairs = __popc(even & odd);
     // Coalesce only full waves in one format. Never transmit a hole.
     if (active == 64U) {
         if (lane == 0U) {
             stats[0] = active;
             stats[1] = 8U;
-            stats[2] = pairs;
         }
         if (lane < 8U) {
             auto* w = out + lane * 8U;
-            const uint32_t span = 8U * (plain ? kRowBytes : WaveCodec::wireBytes);
-            const uint64_t off = (plain ? 0ULL : packedDelta) + uint64_t(lane) * span;
+            const uint32_t span = 8U * WaveCodec::wireBytes;
+            const uint64_t off = packedDelta + uint64_t(lane) * span;
             w[0] = header[0];
             w[1] = header[1];
             w[2] = header[2];
@@ -244,7 +246,6 @@ __simt_vf__ __launch_bounds__(32) inline void BuildReturnWave(
     if (lane == 0U) {
         stats[0] = active;
         stats[1] = bb;
-        stats[2] = pairs;
     }
     // The immutable, local ready line already contains the epoch and raw
     // exceptions for this wave. Reuse the existing ordered notification.
@@ -254,8 +255,8 @@ __simt_vf__ __launch_bounds__(32) inline void BuildReturnWave(
     for (uint32_t j = 0U; j < entries; ++j) {
         auto* w = out + 8U * (index + j);
         const uint32_t token = i + uint32_t(!a) + j;
-        const uint32_t bytes = plain ? kRowBytes : WaveCodec::wireBytes;
-        const uint64_t off = (plain ? 0ULL : packedDelta) + uint64_t(token) * bytes;
+        constexpr uint32_t bytes = WaveCodec::wireBytes;
+        const uint64_t off = packedDelta + uint64_t(token) * bytes;
         w[0] = header[0];
         w[1] = header[1];
         w[2] = header[2];
@@ -362,16 +363,13 @@ public:
     }
     __aicore__ inline uint32_t Returns(LocalTensor<uint32_t> plan, uint32_t n, uint64_t src,
                                       uint64_t dst, uint64_t ready, bool last,
-                                        uint64_t maskLine,
-                                        uint32_t plain, uint64_t packedDelta)
+                                      uint64_t maskLine, uint64_t packedDelta)
     {
         auto* stats = reinterpret_cast<__ubuf__ uint32_t*>(hdr_ + 24U);
         Fence<HardEvent::MTE2_V>(EVENT_ID5);
         asc_vf_call<BuildReturnWave>(dim3(32), out_, hdr_, Marker(last),
             reinterpret_cast<__ubuf__ const uint32_t*>(plan.GetPhyAddr()), stats, src, dst, ready, n,
-              peer_,
-              maskLine,
-              plain, packedDelta);
+            peer_, maskLine, packedDelta);
         Fence<HardEvent::V_S>(EVENT_ID5);
         blocks_ = stats[1] + 1U;
         return stats[0];
