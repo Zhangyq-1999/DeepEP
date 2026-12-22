@@ -118,7 +118,8 @@ def test_ep16_dispatch_preserves_routes(monkeypatch, h, e, k, smooth, capturing,
     assert (ids is not original_ids) == copy_routes
     assert (weights is not original_weights) == copy_routes
     assert ids.shape == (b, k) and ids.dtype == "torch.int64"
-    assert weights is tensors["weights"] and weights.dtype == "torch.float32"
+    assert tensors["weights"] is original_weights
+    assert weights.dtype == "torch.float32"
     assert handle.pair8_plan is tensors["pair8_plan"]
     assert handle.pair8_plan.shape == (2, capacity, 16)
     assert handle.num_tokens_per_rank is tensors["num_tokens_per_rank"]
