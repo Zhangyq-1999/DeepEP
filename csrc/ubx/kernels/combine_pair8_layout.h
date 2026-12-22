@@ -7,7 +7,7 @@ namespace UbxCombine::Pair8Layout {
 constexpr uint64_t dafStageOffset = deep_ep::kEp16CombineUrmaBytes - (16ULL << 20U);
 constexpr uint32_t maxTile = 4096, slots = 8, contexts = 4;
 constexpr uint32_t txLanes = 4U;
-constexpr uint32_t waveTokens = 64U;
+constexpr uint32_t stripTokens = 8U, waveTokens = 64U;
 
 __aicore__ inline constexpr uint32_t WaveCount(uint32_t tokens)
 {
@@ -20,7 +20,7 @@ enum class Transport { Raw, Packed, Network };
 // Neither local output capacity nor the number of expert rows selects a wire format.
 __aicore__ inline constexpr Transport SelectTransport(uint32_t high, bool packed, bool network)
 {
-    if (!packed || high <= 16U) return Transport::Raw;
+    if (!packed || high <= stripTokens) return Transport::Raw;
     if (network && high > 384U) return Transport::Network;
     return Transport::Packed;
 }

@@ -58,8 +58,8 @@ __simd_vf__ inline void EncodeRow(__ubuf__ uint8_t* raw, __ubuf__ uint8_t* packe
     }
     StampFrameTails(packet, epoch, frames);
 }
-__aicore__ inline void EncodeStart(AscendC::LocalTensor<uint8_t> raw,
-                                   AscendC::LocalTensor<uint8_t> packet, uint32_t epoch)
+__aicore__ inline void EncodeStart(AscendC::LocalTensor<uint8_t> raw, AscendC::LocalTensor<uint8_t> packet,
+                                   uint32_t epoch)
 {
     EncodeRow(reinterpret_cast<__ubuf__ uint8_t*>(raw.GetPhyAddr()),
               reinterpret_cast<__ubuf__ uint8_t*>(packet.GetPhyAddr()), epoch);
@@ -68,7 +68,7 @@ __aicore__ inline uint32_t EncodeFinish(AscendC::LocalTensor<uint8_t> packet)
 {
     return packet.ReinterpretCast<uint32_t>().GetValue(encodedCountOffset / 4U);
 }
-template<bool Flush = true>
+template <bool Flush = true>
 __simd_callee__ inline void RestoreFrameTails(__ubuf__ uint8_t* packet, uint32_t n)
 {
     uint32_t words = 2U * (n - 1U);
@@ -82,23 +82,23 @@ __simd_callee__ inline void RestoreFrameTails(__ubuf__ uint8_t* packet, uint32_t
     asc_scatter(reinterpret_cast<__ubuf__ uint32_t*>(packet), saved, index, active);
     if constexpr (Flush) asc_mem_bar(VST_VLD);
 }
-template<bool First>
-__simd_vf__ inline void DecodeReadyPair(__ubuf__ uint8_t* a, __ubuf__ uint8_t* b, __ubuf__ float* accum,
-                                       uint32_t na, uint32_t nb, float wa, float wb)
+template <bool First>
+__simd_vf__ inline void DecodeReadyPair(__ubuf__ uint8_t* a, __ubuf__ uint8_t* b, __ubuf__ float* accum, uint32_t na,
+                                        uint32_t nb, float wa, float wb)
 {
     RestoreFrameTails<false>(a, na);
     RestoreFrameTails(b, nb);
     WaveCodec::DecodePairBody<true, true, First>(a, b, accum, wa, wb);
 }
-template<bool First, bool Unit>
+template <bool First, bool Unit>
 __simd_vf__ inline void DecodeAddRow(__ubuf__ uint8_t* packet, __ubuf__ float* accum, float weight, uint32_t n)
 {
     if (n < 18U) RestoreFrameTails(packet, n);
     WaveCodec::DecodeBody<First, Unit>(packet, accum, weight, n < 17U);
 }
-template<bool First, bool Unit>
+template <bool First, bool Unit>
 __aicore__ inline void DecodeAddFused(AscendC::LocalTensor<uint8_t> packet, AscendC::LocalTensor<float> accum,
-                                     float weight, uint32_t n)
+                                      float weight, uint32_t n)
 {
     DecodeAddRow<First, Unit>(reinterpret_cast<__ubuf__ uint8_t*>(packet.GetPhyAddr()),
                               reinterpret_cast<__ubuf__ float*>(accum.GetPhyAddr()), weight, n);
@@ -167,8 +167,7 @@ __simd_callee__ inline void IncludeTail(vector_bool& selected, vector_uint32_t t
     auto extra = asc_and(asc_eq_scalar(k, 6U, live), asc_ge_scalar(token, tailFirst, live), live);
     selected = asc_or(selected, extra, live);
 }
-__simd_vf__ inline void NetworkMask(__ubuf__ uint32_t* out, __ubuf__ uint32_t* routes,
-                                    uint32_t n, uint32_t peer)
+__simd_vf__ inline void NetworkMask(__ubuf__ uint32_t* out, __ubuf__ uint32_t* routes, uint32_t n, uint32_t peer)
 {
     vector_int32_t lane = asc_arange(0);
     uint32_t one = 1U;
@@ -198,9 +197,9 @@ __simd_vf__ inline void NetworkMask(__ubuf__ uint32_t* out, __ubuf__ uint32_t* r
         asc_storealign(out + b * 8U, sum, first);
     }
 }
-template<bool hasNic>
-__simd_vf__ inline void Classify(__ubuf__ uint32_t* out, __ubuf__ uint32_t* routes,
-                                uint32_t n, uint32_t sender, uint32_t bands)
+template <bool hasNic>
+__simd_vf__ inline void Classify(__ubuf__ uint32_t* out, __ubuf__ uint32_t* routes, uint32_t n, uint32_t sender,
+                                 uint32_t bands)
 {
     const uint32_t halfRank = sender / 8U;
     vector_int32_t lane = asc_arange(0);
@@ -249,8 +248,7 @@ __simd_vf__ inline void Classify(__ubuf__ uint32_t* out, __ubuf__ uint32_t* rout
         }
     }
 }
-__simd_vf__ inline void ReadyLengths(__ubuf__ uint32_t* out, __ubuf__ uint32_t* words,
-                                    uint32_t count, uint32_t epoch)
+__simd_vf__ inline void ReadyLengths(__ubuf__ uint32_t* out, __ubuf__ uint32_t* words, uint32_t count, uint32_t epoch)
 {
     const auto live = asc_update_mask_b32(count);
     vector_int32_t lane = asc_arange(0);
@@ -271,7 +269,7 @@ __simd_vf__ inline void ReadyLengths(__ubuf__ uint32_t* out, __ubuf__ uint32_t* 
     asc_select(lengths, zero, n, bad);
     asc_storealign(out, lengths, live);
 }
-template<bool hasNic>
+template <bool hasNic>
 class CodecKernel {
     const __gm__ UbxDispatch::CommArgs* comm_;
     LocalTensor<uint8_t> mem_;
@@ -302,8 +300,7 @@ class CodecKernel {
     {
         if (frames > minFrames) {
             constexpr uint32_t prefix = minFrames * 512U;
-            DataCopy(UbxTransport::Tensor(Slot(peer, row) + prefix, true), packet[prefix],
-                     (frames - minFrames) * 512U);
+            DataCopy(UbxTransport::Tensor(Slot(peer, row) + prefix, true), packet[prefix], (frames - minFrames) * 512U);
         }
     }
     static constexpr uint32_t mteSenders = hasNic ? txCores - 2U : txCores;
@@ -376,7 +373,8 @@ class CodecKernel {
                     auto data = mem_[raw + j * 8192U];
                     // Reserve 0 for not-ready and 1 for the padded raw row.
                     // A payload ending with either value gets a separate trailer.
-                    const uint32_t skip = uint32_t(data.template ReinterpretCast<uint32_t>().GetValue(2047U) > 1U) * 512U;
+                    const uint32_t skip =
+                        uint32_t(data.template ReinterpretCast<uint32_t>().GetValue(2047U) > 1U) * 512U;
                     auto local = stage + t * slotBytes;
                     DataCopy(UbxTransport::Tensor(local + skip, true), data, 8192U);
                     if (!skip) DataCopy(UbxTransport::Tensor(local + 8192U, true), mem_[pad], 512U);
@@ -408,7 +406,9 @@ class CodecKernel {
             }
         }
     }
-    struct Transfer { uint32_t peer, row; };
+    struct Transfer {
+        uint32_t peer, row;
+    };
     struct Sender {
         Transfer loaded[rawSlots];
         Transfer encoded;
@@ -466,8 +466,8 @@ class CodecKernel {
         if constexpr (hasNic) return s * mteSenders + (s < full ? (s + core_) % mteSenders : tailLane);
         return s * mteSenders + core_;
     }
-    __aicore__ inline void StageStripes(LocalTensor<uint32_t> table, GlobalTensor<uint32_t> routes,
-                                        uint32_t tile, uint32_t n, uint32_t full, uint32_t tailLane)
+    __aicore__ inline void StageStripes(LocalTensor<uint32_t> table, GlobalTensor<uint32_t> routes, uint32_t tile,
+                                        uint32_t n, uint32_t full, uint32_t tailLane)
     {
         if constexpr (!hasNic) {
             DataCopyPad(table, routes[3U * StripeRow(tile, full, tailLane)],
@@ -484,8 +484,8 @@ class CodecKernel {
                 if (run > full - s) run = full - s;
                 if (run > n - i) run = n - i;
             }
-            DataCopyPad(table[i * routeWords], routes[3U * row],
-                        {uint16_t(run), 12U, mteSenders * 12U, 0U, 0U}, {false, 0U, 0U, 0});
+            DataCopyPad(table[i * routeWords], routes[3U * row], {uint16_t(run), 12U, mteSenders * 12U, 0U, 0U},
+                        {false, 0U, 0U, 0});
             i += run;
         }
     }
@@ -510,7 +510,7 @@ class CodecKernel {
             StageStripes(table, routes, tile, n, full, tailLane);
             UbxTransport::Sync<HardEvent::MTE2_V>(7);
             Classify<hasNic>(reinterpret_cast<__ubuf__ uint32_t*>(masks.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ uint32_t*>(table.GetPhyAddr()), n, rank_, bands);
+                             reinterpret_cast<__ubuf__ uint32_t*>(table.GetPhyAddr()), n, rank_, bands);
             UbxTransport::Sync<HardEvent::V_S>(7);
             static_assert(maskBase + tileRows * (classes + 1U) <= localState);
             // For a multi-tile scan the final drain consumes unused credits.
@@ -554,7 +554,10 @@ class CodecKernel {
         uint32_t probe, subtotalProbe;
         bool first;
     };
-    struct Input { uint32_t lane, frames; float weight; };
+    struct Input {
+        uint32_t lane, frames;
+        float weight;
+    };
     __aicore__ inline void Open(Token& x, uint32_t c, bool relay, uint32_t t)
     {
         auto ids = mem_[rawBase + x.index * 64U].template ReinterpretCast<uint32_t>();
@@ -660,8 +663,7 @@ class CodecKernel {
         const uint32_t extra = n - prefix;
         UbxTransport::Sync<HardEvent::S_MTE2>(7);
         const auto suffix = Slot(rank_, row) + prefix * 512U;
-        DataCopy(marks, UbxTransport::Tensor(suffix + 480U, true),
-                 {uint16_t(extra), 1U, 15U, 0U});
+        DataCopy(marks, UbxTransport::Tensor(suffix + 480U, true), {uint16_t(extra), 1U, 15U, 0U});
         UbxTransport::Sync<HardEvent::MTE2_S>(7);
         return VerifyExtra(marks, n);
     }
@@ -673,8 +675,7 @@ class CodecKernel {
         inputs_.Loaded(lane);
         return {lane, n, w};
     }
-    __aicore__ inline Input LoadReady(GM_ADDR start, LocalTensor<float> weights, uint32_t t,
-                                      uint32_t k, uint32_t n)
+    __aicore__ inline Input LoadReady(GM_ADDR start, LocalTensor<float> weights, uint32_t t, uint32_t k, uint32_t n)
     {
         auto source = hasNic && n >= 18U ? Inbox(NicSlot(t, k)) + (n == 18U ? 512U : 0U) : start + k * slotBytes;
         return Load(source, n, weights.GetValue(k));
@@ -684,16 +685,20 @@ class CodecKernel {
     {
         inputs_.WaitLoaded(row.lane);
         auto packet = mem_[inputBase_ + row.lane * rxStride];
-        if (x.first) DecodeAddFused<true, unit>(packet, accum, row.weight, row.frames);
-        else DecodeAddFused<false, unit>(packet, accum, row.weight, row.frames);
+        if (x.first)
+            DecodeAddFused<true, unit>(packet, accum, row.weight, row.frames);
+        else
+            DecodeAddFused<false, unit>(packet, accum, row.weight, row.frames);
         x.first = false;
         PipeBarrier<PIPE_V>();
         inputs_.Release(row.lane);
     }
     static_assert(rxSlots == 4U);
-    struct ReadyPair { Input a, b; };
-    __aicore__ inline ReadyPair LoadPair(uint32_t& prefix, const Token& x, GM_ADDR start,
-                                         LocalTensor<float> weights, uint32_t t)
+    struct ReadyPair {
+        Input a, b;
+    };
+    __aicore__ inline ReadyPair LoadPair(uint32_t& prefix, const Token& x, GM_ADDR start, LocalTensor<float> weights,
+                                         uint32_t t)
     {
         uint32_t k = __builtin_ctz(prefix);
         prefix &= prefix - 1U;
@@ -717,8 +722,10 @@ class CodecKernel {
         auto* pa = reinterpret_cast<__ubuf__ uint8_t*>(mem_[inputBase_ + a.lane * rxStride].GetPhyAddr());
         auto* pb = reinterpret_cast<__ubuf__ uint8_t*>(mem_[inputBase_ + b.lane * rxStride].GetPhyAddr());
         auto* sum = reinterpret_cast<__ubuf__ float*>(accum.GetPhyAddr());
-        if (x.first) DecodeReadyPair<true>(pa, pb, sum, a.frames, b.frames, a.weight, b.weight);
-        else DecodeReadyPair<false>(pa, pb, sum, a.frames, b.frames, a.weight, b.weight);
+        if (x.first)
+            DecodeReadyPair<true>(pa, pb, sum, a.frames, b.frames, a.weight, b.weight);
+        else
+            DecodeReadyPair<false>(pa, pb, sum, a.frames, b.frames, a.weight, b.weight);
         x.first = false;
         PipeBarrier<PIPE_V>();
         inputs_.Release(a.lane);
@@ -766,8 +773,7 @@ class CodecKernel {
         }
         ++writes_;
     }
-    __aicore__ inline void ObserveExperts(Token& x, uint32_t c, uint32_t t, bool relay,
-                                            LocalTensor<uint32_t> ready)
+    __aicore__ inline void ObserveExperts(Token& x, uint32_t c, uint32_t t, bool relay, LocalTensor<uint32_t> ready)
     {
         uint32_t probe = x.probe;
         for (uint32_t todo = x.remaining & ~x.seen; todo; todo &= todo - 1U) {
@@ -816,7 +822,8 @@ class CodecKernel {
                 Add(pending, accum, x);
                 Add<true>(partial, accum, x);
                 x.subtotal = false;
-            } else Add(pending, accum, x);
+            } else
+                Add(pending, accum, x);
             if (x.remaining) {
                 return false;
             }
@@ -919,8 +926,10 @@ class CodecKernel {
         if (worker >= sourceN) return;
         const uint32_t sourceRows = 1U + (sourceN - 1U - worker) / reducers;
         weightBase_ = rawBase + sourceRows * 64U;
-        if (relay) PairedInputs(worker, sourceRows);
-        else SourceInputs(routes, worker, sourceRows, !helper);
+        if (relay)
+            PairedInputs(worker, sourceRows);
+        else
+            SourceInputs(routes, worker, sourceRows, !helper);
         if (worker >= bs) return;
         if (hasNic && !relay) Duplicate(mem_[netReset].template ReinterpretCast<uint32_t>(), 0U, 8U);
         const uint32_t count = 1U + (bs - 1U - worker) / reducers;
@@ -930,10 +939,10 @@ class CodecKernel {
         inputs_.Drain();
         for (uint32_t i = 0U; i < 2U && i < writes_; ++i) WaitFlag<HardEvent::MTE3_V>(i);
     }
+
 public:
-    __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR dest, GM_ADDR routes, GM_ADDR output,
-                               uint32_t own, uint32_t peer, uint32_t high, uint32_t rows,
-                               GM_ADDR routerWeights)
+    __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR dest, GM_ADDR routes, GM_ADDR output, uint32_t own,
+                               uint32_t peer, uint32_t high, uint32_t rows, GM_ADDR routerWeights)
     {
         comm_ = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
         rank_ = comm_->rank;
@@ -943,14 +952,19 @@ public:
         auto state = mem_[localState].template ReinterpretCast<uint32_t>();
         const uint64_t mine = control + core_ * 32U;
         epoch_ = state.GetValue(0U) + 1U;
-        if (epoch_ == 0U) { Trap(); return; }
+        if (epoch_ == 0U) {
+            Trap();
+            return;
+        }
         state.SetValue(0U, epoch_);
         bank_ = plane + (epoch_ & 1U) * planePitch;
         UbxTransport::Sync<HardEvent::S_MTE3>(7);
         DataCopy(UbxTransport::Tensor(Ptr(rank_, mine), true), mem_[localState], 32U);
         if (core_ < txCores) {
-            if (hasNic && core_ >= mteSenders) SendRoce(expert, dest, rows);
-            else Send(expert, dest, rows, high);
+            if (hasNic && core_ >= mteSenders)
+                SendRoce(expert, dest, rows);
+            else
+                Send(expert, dest, rows, high);
             if (core_ < reducers && own > reducers) {
                 static_assert(tableBase + rxSlots * rxStride + width * 2U <= flagsBase);
                 inputBase_ = tableBase;
@@ -962,4 +976,4 @@ public:
         PipeBarrier<PIPE_ALL>();
     }
 };
-}
+}  // namespace UbxCombine::Pair8Codec

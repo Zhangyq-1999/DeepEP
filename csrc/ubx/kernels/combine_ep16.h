@@ -2,6 +2,9 @@
 #pragma once
 
 #include <ubx/kernels/combine_ep16_compact.h>
+#ifdef EP16_STRIPED
+#include <ubx/kernels/combine_ep16_striped.h>
+#endif
 #ifdef EP16_PACKED
 #include <ubx/kernels/combine_ep16_packed.h>
 #endif
@@ -11,8 +14,7 @@
 
 namespace UbxCombine::Pair8 {
 // Only the general tiled path uses the minimum to balance uneven batches.
-// With a packed specialization the tiled path runs only for high <= 16.
-#ifdef EP16_PACKED
+#ifdef EP16_STRIPED
 constexpr bool needMinLength = false;
 #else
 constexpr bool needMinLength = kWaves > 1U;
@@ -44,14 +46,13 @@ __aicore__ inline void ZeroTail(GM_ADDR output, uint32_t first, uint32_t end)
     out.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(output));
     Duplicate(zerosUb.ReinterpretCast<float>(), 0.0f, rowHidden / 2U);
     UbxTransport::Sync<HardEvent::V_MTE3>(7);
-    for (uint32_t t = start; t < end; t += GetBlockNum())
-        DataCopy(out[t * rowHidden], zerosUb, rowHidden);
+    for (uint32_t t = start; t < end; t += GetBlockNum()) DataCopy(out[t * rowHidden], zerosUb, rowHidden);
     PipeBarrier<PIPE_ALL>();
 }
 
-__aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR counts,
-                                  GM_ADDR ids, GM_ADDR weights, GM_ADDR output, uint32_t bs,
-                                  uint32_t rowLimit, uint32_t pitch, GM_ADDR lengths)
+__aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR counts, GM_ADDR ids,
+                                 GM_ADDR weights, GM_ADDR output, uint32_t bs, uint32_t rowLimit, uint32_t pitch,
+                                 GM_ADDR lengths)
 {
     GlobalTensor<uint32_t> src;
     src.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(lengths));
@@ -79,7 +80,11 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
 #else
     constexpr bool network = false;
 #endif
+#if defined(EP16_STRIPED) && !defined(EP16_PACKED)
+    const bool needsRows = core < Striped::senders;
+#else
     const bool needsRows = network || core < senders;
+#endif
     LocalTensor<int32_t> last(TPosition::VECCALC, 320U, 8U);
     if (needsRows) {
         GlobalTensor<int32_t> prefix;
@@ -94,7 +99,10 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
     const uint32_t rows = needsRows ? uint32_t(last.GetValue(0U)) : 0U;
     UbxTransport::Sync<HardEvent::V_S>(7);
     const uint32_t high = bounds.GetValue(8U);
-    if (high > pitch || own > bs) { Trap(); return; }
+    if (high > pitch || own > bs || rows > rowLimit) {
+        Trap();
+        return;
+    }
 
     const auto transport = Pair8Layout::SelectTransport(high, packed, network);
     switch (transport) {
@@ -103,7 +111,7 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
             const uint64_t prev = epoch.GetValue(0U);
             UbxTransport::Sync<HardEvent::S_MTE2>(7);
             Pair8Urma::Kernel wave(prev, rows);
-            wave.Run(comm, expert, destinations, ids, weights, output, own, peer, high, rowLimit);
+            wave.Run(comm, expert, destinations, ids, weights, output, own, peer, high);
             break;
         }
 #endif
@@ -121,11 +129,16 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
         }
 #endif
         default: {
+#ifdef EP16_STRIPED
+            UbxTransport::Sync<HardEvent::S_MTE2>(7);
+            if (high) Striped::Run(args, expert, destinations, ids, weights, output, own, peer, rows, high);
+#else
             const uint32_t low = needMinLength ? bounds.GetValue(0U) : high;
             const auto schedule = Pair8Layout::MakeSchedule(own, peer, low, high);
             UbxTransport::Sync<HardEvent::S_MTE2>(7);
             Kernel compact(schedule, rows);
-            compact.Run(comm, expert, destinations, ids, output, own, rowLimit, peer, weights);
+            compact.Run(comm, expert, destinations, ids, output, own, peer, weights);
+#endif
         }
     }
     if (bs > own) ZeroTail(output, own, bs);

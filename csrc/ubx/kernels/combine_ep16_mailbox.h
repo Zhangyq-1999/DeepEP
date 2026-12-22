@@ -50,14 +50,12 @@ constexpr uint64_t kPartialDoneCtrl = 114688ULL;
 constexpr uint64_t kPartialWaveReadyCtrl = 163840ULL;
 constexpr uint64_t kWaveRelayReadyCtrl = 196608ULL;
 constexpr uint64_t kWaveFinalReadyCtrl = 229376ULL;
-constexpr uint64_t kStageReadyCtrl = 294912ULL;
 constexpr uint64_t kScanMetaCtrl = 327680ULL;
-constexpr uint64_t kStageW0ProgCtrl = 339968ULL;
 // Keep each replica's two banks and eight waves together. Concurrent
 // polls of different replicas then address different 512-byte regions.
 constexpr uint64_t kReplicaStride = 2ULL * kMaxWaves * kLine;
 static_assert(kWaveRelayReadyCtrl + kReducers * kReplicaStride <= kWaveFinalReadyCtrl);
-static_assert(kWaveFinalReadyCtrl + 2ULL * kReducers * kReplicaStride <= kStageReadyCtrl);
+static_assert(kWaveFinalReadyCtrl + 2ULL * kReducers * kReplicaStride <= kScanMetaCtrl);
 constexpr uint32_t kUbBytes = 192U * 1024U;
 constexpr uint32_t kFinalBanks = 2U;
 static_assert(kWaveTokens == 2U * kReducers && 2U % kFinalBanks == 0U);
@@ -138,7 +136,10 @@ struct Mailbox {
         return kExpertStageOffset + uint64_t(bank) * kExpertStageBankBytes +
                (uint64_t(senderCore) * kStageRingRows + slot) * kRowBytes;
     }
-    __aicore__ static constexpr uint64_t EpochOff(uint32_t c) { return kControlOffset + kEpochCtrl + uint64_t(c) * kLine; }
+    __aicore__ static constexpr uint64_t EpochOff(uint32_t c)
+    {
+        return kControlOffset + kEpochCtrl + uint64_t(c) * kLine;
+    }
     __aicore__ static constexpr uint64_t WaveRelayOff(uint32_t b, uint32_t sender, uint32_t w)
     {
         return kControlOffset + kWaveRelayCtrl + ((uint64_t(b) * kMaxWaves + w) * kRanks + sender) * kLine;
@@ -169,14 +170,6 @@ struct Mailbox {
         // Adjacent subtotal and DIRECT lines can be sampled in one DMA.
         return kControlOffset + kWaveFinalReadyCtrl + (uint64_t(b) * kReducers + rep) * kReplicaStride +
                (2U * w + 1U) * kLine;
-    }
-    __aicore__ static constexpr uint64_t StageReadyOff(uint32_t b, uint32_t senderCore, uint32_t bucket)
-    {
-        return kControlOffset + kStageReadyCtrl + ((uint64_t(b) * 7U + senderCore) * (2U * kMaxWaves) + bucket) * kLine;
-    }
-    __aicore__ static constexpr uint64_t StageW0ProgOff(uint32_t b, uint32_t senderCore)
-    {
-        return kControlOffset + kStageW0ProgCtrl + (uint64_t(b) * 7U + senderCore) * kLine;
     }
     __aicore__ static constexpr uint64_t ScanMetaOff(uint32_t b, uint32_t r)
     {

@@ -39,7 +39,8 @@ def test_no_group_does_not_read_inputs():
 @pytest.mark.parametrize("smooth", [False, True])
 @pytest.mark.parametrize("capturing", [False, True])
 @pytest.mark.parametrize("b", [0, 7, 32])
-def test_ep16_dispatch_retains_pair8_for_every_shape(monkeypatch, h, e, k, smooth, capturing, b):
+@pytest.mark.parametrize("copy_routes", [False, True])
+def test_ep16_dispatch_preserves_routes(monkeypatch, h, e, k, smooth, capturing, b, copy_routes):
     device = SimpleNamespace(type="npu", index=0)
     caller = SimpleNamespace(device=0, npu_stream=1)
     comm = SimpleNamespace(device=0, npu_stream=2)
@@ -103,15 +104,19 @@ def test_ep16_dispatch_retains_pair8_for_every_shape(monkeypatch, h, e, k, smoot
     table = Tensor((1, h), "torch.float32") if smooth else None
     output_rows = 16 * capacity * min(k, e // 16)
     # A shape capability dict cannot select a different EP16 metadata protocol.
+    original_ids = Tensor((b, k), "torch.int64")
+    original_weights = Tensor((b, k), "torch.float32")
     result = buffer._dispatch_low_latency(
-        hidden if smooth else (hidden, scales), Tensor((b, k), "torch.int64"),
-        Tensor((b, k), "torch.float32"), e, capacity, True, False,
+        hidden if smooth else (hidden, scales), original_ids,
+        original_weights, e, capacity, copy_routes, False,
         {"capacity_rows": output_rows, "pair8": False}, table,
     )
     handle, tensors = result[3], launches[0]
     assert tensors["pair8_plan"].shape == (2, capacity, 16)
     assert tensors["pair8_plan"].dtype == "torch.int32"
-    ids, weights = handle._combine_routes
+    ids, weights = handle.topk_idx, handle._combine_weights
+    assert (ids is not original_ids) == copy_routes
+    assert (weights is not original_weights) == copy_routes
     assert ids.shape == (b, k) and ids.dtype == "torch.int64"
     assert weights is tensors["weights"] and weights.dtype == "torch.float32"
     assert handle.pair8_plan is tensors["pair8_plan"]

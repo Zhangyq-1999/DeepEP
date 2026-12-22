@@ -153,12 +153,13 @@ def test_ep16_uses_original_routes_and_row_identity(setup, bs, h, k, e, rows):
     s.x.shape = (rows, h)
     with pytest.raises(ValueError, match="original routes"):
         s.buffer.combine(s.x, s.handle)
-    s.handle._combine_routes = (s.Tensor((bs, k), "torch.int64"), s.Tensor((bs, k), "torch.float32"))
+    s.handle.topk_idx = s.Tensor((bs, k), "torch.int64")
+    s.handle._combine_weights = s.Tensor((bs, k), "torch.float32")
     s.handle.num_tokens_per_rank = s.Tensor((16,), "torch.int32")
     output, _, _ = s.buffer.combine(s.x, s.handle)
     assert output.shape == (bs, h)
     tensors = next(entry[1] for entry in s.log if entry[0] == "launch")
-    assert (tensors["raw_ids"], tensors["raw_weights"]) == s.handle._combine_routes
+    assert (tensors["raw_ids"], tensors["raw_weights"]) == (s.handle.topk_idx, s.handle._combine_weights)
     assert tensors["destination_index"] is s.handle.destination_index
     assert tensors["num_tokens_per_rank"] is s.handle.num_tokens_per_rank
     assert set(tensors) == {
@@ -170,12 +171,13 @@ def test_ep16_uses_original_routes_and_row_identity(setup, bs, h, k, e, rows):
     (0, 1), (0, 512), (1, 512), (32, 32), (64, 128), (128, 512),
     (256, 257), (257, 512), (416, 416), (417, 512), (512, 512),
 ])
-def test_pair8_reads_dispatch_counts_without_host_transfers(setup, local_bs, capacity):
+def test_ep16_reads_dispatch_counts_without_host_transfers(setup, local_bs, capacity):
     s = setup
     s.runtime.world_size = s.handle.world_size = 16
     s.handle.num_tokens, s.handle.num_max_tokens_per_rank = local_bs, capacity
     shape = (local_bs, s.handle.num_topk)
-    s.handle._combine_routes = (s.Tensor(shape, "torch.int64"), s.Tensor(shape, "torch.float32"))
+    s.handle.topk_idx = s.Tensor(shape, "torch.int64")
+    s.handle._combine_weights = s.Tensor(shape, "torch.float32")
     s.buffer._upload_low_latency = lambda *args: pytest.fail("EP16 tiling H2D")
     for _ in range(2):
         # Mock tensors have no .cpu(), .item(), .tolist() or indexing.
@@ -185,7 +187,7 @@ def test_pair8_reads_dispatch_counts_without_host_transfers(setup, local_bs, cap
         assert out.shape == (local_bs, s.handle.hidden)
         tensors = next(entry[1] for entry in reversed(s.log) if entry[0] == "launch")
         assert tensors["num_tokens_per_rank"] is lengths
-        assert (tensors["raw_ids"], tensors["raw_weights"]) == s.handle._combine_routes
+        assert (tensors["raw_ids"], tensors["raw_weights"]) == (s.handle.topk_idx, s.handle._combine_weights)
         assert ("use", lengths, s.comm) in s.log
     assert not any(entry[0] == "tiling" for entry in s.log)
 

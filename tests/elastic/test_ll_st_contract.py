@@ -322,10 +322,10 @@ int main() {
         }
     for (uint32_t high = 0; high <= 512; ++high) {
         using T = Mem::Transport;
-        const T expected = high <= 16 ? T::Raw : high <= 384 ? T::Packed : T::Network;
+        const T expected = high <= 8 ? T::Raw : high <= 384 ? T::Packed : T::Network;
         assert(Mem::SelectTransport(high, true, true) == expected);
         assert(Mem::SelectTransport(high, false, false) == T::Raw);
-        assert(Mem::SelectTransport(high, true, false) == (high <= 16 ? T::Raw : T::Packed));
+        assert(Mem::SelectTransport(high, true, false) == (high <= 8 ? T::Raw : T::Packed));
         unsigned route_rows = 0, return_rows = 0;
         for (uint32_t r = 0; r < U::kReducers; ++r) {
             const unsigned n = U::RouteRows(high, r);
@@ -432,9 +432,7 @@ int main() {
                 const auto direct = A::WaveFinalReadyOff(b, w, r);
                 control.push_back({direct - U::kLine, direct + U::kLine});
             }
-    control.push_back({A::StageReadyOff(0U, 0U, 0U), A::StageReadyOff(1U, 6U, 15U) + U::kLine});
     control.push_back({A::ScanMetaOff(0U, 0U), A::ScanMetaOff(1U, 31U) + 64U});
-    control.push_back({A::StageW0ProgOff(0U, 0U), A::StageW0ProgOff(1U, 6U) + U::kLine});
     disjoint(data, 0U, U::kControlOffset);
     disjoint(control, U::kControlOffset, U::kScanDataOffset);
     for (uint32_t b : {0U, 1U}) {

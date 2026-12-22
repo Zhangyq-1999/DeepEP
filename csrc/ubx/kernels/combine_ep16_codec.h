@@ -5,11 +5,14 @@
 namespace UbxCombine::WaveCodec {
 constexpr uint32_t wireBytes = 12U * 512U;
 constexpr uint32_t rawBytes = 8192U;
-constexpr uint32_t body = 5704U; // low bytes, three bitplanes, palette, 16 prefix counts
+constexpr uint32_t body = 5704U;  // low bytes, three bitplanes, palette, 16 prefix counts
 constexpr uint32_t scratch = 9984U;
 static_assert(body + 4096U + 32U <= scratch);
-__aicore__ inline constexpr bool Fits(uint32_t misses) { return misses <= wireBytes - body; }
-template<uint16_t Blocks>
+__aicore__ inline constexpr bool Fits(uint32_t misses)
+{
+    return misses <= wireBytes - body;
+}
+template <uint16_t Blocks>
 __simd_callee__ inline void SamplePalette(__ubuf__ uint8_t* raw, vector_uint8_t& a, vector_uint8_t& palette)
 {
     const auto bytes = asc_create_mask_b8(PAT_ALL);
@@ -38,14 +41,13 @@ __simd_callee__ inline void SamplePalette(__ubuf__ uint8_t* raw, vector_uint8_t&
     auto offsets = asc_duplicate_scalar(0x7f020100U);
     const auto indices = asc_add(a, reinterpret_cast<vector_uint8_t&>(offsets), bytes);
     uint32_t count = 4U;
-    palette = asc_select(asc_and(indices, magnitude, bytes), asc_duplicate_scalar(uint8_t(0)),
-                         asc_update_mask_b8(count));
+    palette =
+        asc_select(asc_and(indices, magnitude, bytes), asc_duplicate_scalar(uint8_t(0)), asc_update_mask_b8(count));
 }
 // Keep all eight low bits. The sign bit plus two indices encode either
 // six signed matches or those same six and the fourth positive bin.
-template<bool Framed, bool ExportCount = false>
-__simd_callee__ inline void EncodeBody(__ubuf__ uint8_t* raw, __ubuf__ uint8_t* packet,
-                                      __ubuf__ uint32_t* count)
+template <bool Framed, bool ExportCount = false>
+__simd_callee__ inline void EncodeBody(__ubuf__ uint8_t* raw, __ubuf__ uint8_t* packet, __ubuf__ uint32_t* count)
 {
     const auto bytes = asc_create_mask_b8(PAT_ALL);
     const auto magnitude = asc_duplicate_scalar(uint8_t(127));
@@ -91,14 +93,14 @@ __simd_callee__ inline void EncodeBody(__ubuf__ uint8_t* raw, __ubuf__ uint8_t* 
     if constexpr (ExportCount) asc_storealign_squeeze_status(count);
     asc_squeeze_and_storeunalign_finalize(residual, residualState);
 }
-template<bool ExportCount = false>
+template <bool ExportCount = false>
 __simd_vf__ inline void Encode(__ubuf__ uint8_t* raw, __ubuf__ uint8_t* packet, __ubuf__ uint32_t* count = nullptr)
 {
     EncodeBody<false, ExportCount>(raw, packet, count);
 }
 
-__simd_callee__ inline void LoadPalette(__ubuf__ uint8_t* packet, vector_uint8_t& p0,
-                                         vector_uint8_t& p1, vector_uint8_t& p2, vector_uint8_t& p3)
+__simd_callee__ inline void LoadPalette(__ubuf__ uint8_t* packet, vector_uint8_t& p0, vector_uint8_t& p1,
+                                        vector_uint8_t& p2, vector_uint8_t& p3)
 {
     const auto bytes = asc_create_mask_b8(PAT_ALL);
     const uint32_t palette = reinterpret_cast<__ubuf__ uint32_t*>(packet + 5632U)[0];
@@ -107,11 +109,10 @@ __simd_callee__ inline void LoadPalette(__ubuf__ uint8_t* packet, vector_uint8_t
     asc_duplicate_scalar(p2, uint8_t(palette >> 16U), bytes);
     asc_duplicate_scalar(p3, uint8_t(palette >> 24U), bytes);
 }
-__simd_callee__ inline void DecodePacked256(__ubuf__ uint8_t* packet, uint32_t g, uint32_t& begin,
-                                            vector_uint8_t p0, vector_uint8_t p1, vector_uint8_t p2,
-                                            vector_uint8_t sign, vector_uint8_t zero,
-                                            vector_uint8_t fourth,
-                                            vector_uint8_t& left, vector_uint8_t& right)
+__simd_callee__ inline void DecodePacked256(__ubuf__ uint8_t* packet, uint32_t g, uint32_t& begin, vector_uint8_t p0,
+                                            vector_uint8_t p1, vector_uint8_t p2, vector_uint8_t sign,
+                                            vector_uint8_t zero, vector_uint8_t fourth, vector_uint8_t& left,
+                                            vector_uint8_t& right)
 {
     const auto bytes = asc_create_mask_b8(PAT_ALL);
     auto* masks = reinterpret_cast<__ubuf__ uint32_t*>(packet + 4096U);
@@ -134,15 +135,15 @@ __simd_callee__ inline void DecodePacked256(__ubuf__ uint8_t* packet, uint32_t g
     asc_loadalign(low, packet + 256U * g);
     asc_intlv(left, right, low, high);
 }
-template<bool Unit>
+template <bool Unit>
 __simd_callee__ inline void AddBF16x128(vector_float& even, vector_float& odd, vector_bfloat16_t data,
-                                       vector_float weight)
+                                        vector_float weight)
 {
-    const auto halfs = asc_create_mask_b16(PAT_ALL);
+    const auto mask16 = asc_create_mask_b16(PAT_ALL);
     const auto all = asc_create_mask_b32(PAT_ALL);
     vector_float x, y;
-    asc_bfloat162float(x, data, halfs, ASC_POSITION_EVEN);
-    asc_bfloat162float(y, data, halfs, ASC_POSITION_ODD);
+    asc_bfloat162float(x, data, mask16, ASC_POSITION_EVEN);
+    asc_bfloat162float(y, data, mask16, ASC_POSITION_ODD);
     if constexpr (!Unit) {
         asc_mul(x, x, weight, all);
         asc_mul(y, y, weight, all);
@@ -150,7 +151,7 @@ __simd_callee__ inline void AddBF16x128(vector_float& even, vector_float& odd, v
     asc_add(even, even, x, all);
     asc_add(odd, odd, y, all);
 }
-template<bool First, bool Unit>
+template <bool First, bool Unit>
 __simd_callee__ inline void DecodeFold128(__ubuf__ float* accum, vector_bfloat16_t data, vector_float weight)
 {
     vector_float even, odd;
@@ -161,10 +162,10 @@ __simd_callee__ inline void DecodeFold128(__ubuf__ float* accum, vector_bfloat16
         asc_loadalign_deintlv(even, odd, accum);
     }
     AddBF16x128<Unit>(even, odd, data, weight);
-    asc_storealign_intlv(reinterpret_cast<__ubuf__ uint32_t*>(accum),
-                         reinterpret_cast<vector_uint32_t&>(even), reinterpret_cast<vector_uint32_t&>(odd));
+    asc_storealign_intlv(reinterpret_cast<__ubuf__ uint32_t*>(accum), reinterpret_cast<vector_uint32_t&>(even),
+                         reinterpret_cast<vector_uint32_t&>(odd));
 }
-template<bool First, bool Unit>
+template <bool First, bool Unit>
 __simd_callee__ inline void DecodeBody(__ubuf__ uint8_t* packet, __ubuf__ float* accum, float weight, bool packed)
 {
     vector_float factors;
@@ -179,8 +180,7 @@ __simd_callee__ inline void DecodeBody(__ubuf__ uint8_t* packet, __ubuf__ float*
         for (uint16_t g = 0; g < 16; ++g) {
             const uint32_t col = 256U * g;
             vector_uint8_t left, right;
-            DecodePacked256(packet, g, begin, p0, p1, p2, sign, zero,
-                            fourth, left, right);
+            DecodePacked256(packet, g, begin, p0, p1, p2, sign, zero, fourth, left, right);
             DecodeFold128<First, Unit>(accum + col, reinterpret_cast<vector_bfloat16_t&>(left), factors);
             DecodeFold128<First, Unit>(accum + col + 128U, reinterpret_cast<vector_bfloat16_t&>(right), factors);
         }
@@ -193,14 +193,14 @@ __simd_callee__ inline void DecodeBody(__ubuf__ uint8_t* packet, __ubuf__ float*
         }
     }
 }
-template<bool First>
+template <bool First>
 __simd_vf__ inline void DecodeAddRow(__ubuf__ uint8_t* packet, __ubuf__ float* accum, float weight)
 {
     DecodeBody<First, false>(packet, accum, weight, true);
 }
-template<bool First>
-__simd_callee__ inline void DecodeFoldTwo128(__ubuf__ float* accum, vector_uint8_t a, vector_uint8_t b,
-                                             vector_float wa, vector_float wb)
+template <bool First>
+__simd_callee__ inline void DecodeFoldTwo128(__ubuf__ float* accum, vector_uint8_t a, vector_uint8_t b, vector_float wa,
+                                             vector_float wb)
 {
     vector_float even, odd;
     if constexpr (First) {
@@ -211,12 +211,12 @@ __simd_callee__ inline void DecodeFoldTwo128(__ubuf__ float* accum, vector_uint8
     }
     AddBF16x128<false>(even, odd, reinterpret_cast<vector_bfloat16_t&>(a), wa);
     AddBF16x128<false>(even, odd, reinterpret_cast<vector_bfloat16_t&>(b), wb);
-    asc_storealign_intlv(reinterpret_cast<__ubuf__ uint32_t*>(accum),
-                         reinterpret_cast<vector_uint32_t&>(even), reinterpret_cast<vector_uint32_t&>(odd));
+    asc_storealign_intlv(reinterpret_cast<__ubuf__ uint32_t*>(accum), reinterpret_cast<vector_uint32_t&>(even),
+                         reinterpret_cast<vector_uint32_t&>(odd));
 }
-template<bool PackedA, bool PackedB, bool First = false>
-__simd_callee__ inline void DecodePairBody(__ubuf__ uint8_t* a, __ubuf__ uint8_t* b, __ubuf__ float* accum,
-                                      float wa, float wb)
+template <bool PackedA, bool PackedB, bool First = false>
+__simd_callee__ inline void DecodePairBody(__ubuf__ uint8_t* a, __ubuf__ uint8_t* b, __ubuf__ float* accum, float wa,
+                                           float wb)
 {
     const auto bytes = asc_create_mask_b8(PAT_ALL);
     const auto all = asc_create_mask_b32(PAT_ALL);
@@ -249,40 +249,38 @@ __simd_callee__ inline void DecodePairBody(__ubuf__ uint8_t* a, __ubuf__ uint8_t
         DecodeFoldTwo128<First>(accum + col + 128U, aRight, bRight, weightA, weightB);
     }
 }
-template<bool PackedA, bool PackedB, bool First>
-__simd_vf__ inline void DecodeAddPair(__ubuf__ uint8_t* a, __ubuf__ uint8_t* b, __ubuf__ float* accum,
-                                      float wa, float wb)
+template <bool PackedA, bool PackedB, bool First>
+__simd_vf__ inline void DecodeAddPair(__ubuf__ uint8_t* a, __ubuf__ uint8_t* b, __ubuf__ float* accum, float wa,
+                                      float wb)
 {
     DecodePairBody<PackedA, PackedB, First>(a, b, accum, wa, wb);
 }
 // Keep the final multiply, subtotal addition and BF16 rounding in registers.
-template<bool WithDirect>
-__simd_callee__ inline void Finish128(__ubuf__ float* sum, __ubuf__ uint16_t* out,
-                                       vector_uint8_t direct, vector_uint8_t subtotal,
-                                       vector_float weight, vector_bool oddLane)
+template <bool WithDirect>
+__simd_callee__ inline void Finish128(__ubuf__ float* sum, __ubuf__ uint16_t* out, vector_uint8_t direct,
+                                      vector_uint8_t subtotal, vector_float weight, vector_bool oddLane)
 {
     vector_float even, odd;
     asc_loadalign_deintlv(even, odd, sum);
-    if constexpr (WithDirect)
-        AddBF16x128<false>(even, odd, reinterpret_cast<vector_bfloat16_t&>(direct), weight);
+    if constexpr (WithDirect) AddBF16x128<false>(even, odd, reinterpret_cast<vector_bfloat16_t&>(direct), weight);
     vector_float unit;
     asc_duplicate_scalar(unit, 1.0f, asc_create_mask_b32(PAT_ALL));
     AddBF16x128<false>(even, odd, reinterpret_cast<vector_bfloat16_t&>(subtotal), unit);
     const auto all = asc_create_mask_b32(PAT_ALL);
     auto lo = asc_float2bfloat16_rn_sat(even, all, ASC_POSITION_EVEN);
     auto hi = asc_float2bfloat16_rn_sat(odd, all, ASC_POSITION_ODD);
-    const auto rounded = asc_select(reinterpret_cast<vector_uint16_t&>(hi),
-                                    reinterpret_cast<vector_uint16_t&>(lo), oddLane);
+    const auto rounded =
+        asc_select(reinterpret_cast<vector_uint16_t&>(hi), reinterpret_cast<vector_uint16_t&>(lo), oddLane);
     asc_storealign(out, rounded, asc_create_mask_b16(PAT_ALL));
 }
-template<bool WithDirect, bool PackedDirect>
-__simd_vf__ inline void FinishPacked(__ubuf__ uint8_t* subtotal, __ubuf__ float* sum,
-                                     __ubuf__ uint16_t* out, __ubuf__ uint8_t* direct, float factor)
+template <bool WithDirect, bool PackedDirect>
+__simd_vf__ inline void FinishPacked(__ubuf__ uint8_t* subtotal, __ubuf__ float* sum, __ubuf__ uint16_t* out,
+                                     __ubuf__ uint8_t* direct, float factor)
 {
     const auto bytes = asc_create_mask_b8(PAT_ALL);
-    const auto halfs = asc_create_mask_b16(PAT_ALL);
+    const auto mask16 = asc_create_mask_b16(PAT_ALL);
     auto laneBits = asc_duplicate_scalar(uint32_t(0xffffU));
-    const auto oddLane = asc_eq_scalar(reinterpret_cast<vector_uint16_t&>(laneBits), uint16_t(0), halfs);
+    const auto oddLane = asc_eq_scalar(reinterpret_cast<vector_uint16_t&>(laneBits), uint16_t(0), mask16);
     vector_float weight;
     asc_duplicate_scalar(weight, factor, asc_create_mask_b32(PAT_ALL));
     vector_uint8_t p0, p1, p2, d0, d1, d2, sign, zero;
@@ -306,4 +304,4 @@ __simd_vf__ inline void FinishPacked(__ubuf__ uint8_t* subtotal, __ubuf__ float*
         Finish128<WithDirect>(sum + col + 128U, out + col + 128U, dr, right, weight, oddLane);
     }
 }
-} // namespace UbxCombine::WaveCodec
+}  // namespace UbxCombine::WaveCodec

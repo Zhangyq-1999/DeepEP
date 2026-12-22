@@ -605,7 +605,7 @@ class ElasticBuffer:
                     if ep16:
                         result._put_route_tag = native.low_latency_pair8_tag
                         result.pair8_plan = tensors["pair8_plan"]
-                        result._combine_routes = (indices, weights)
+                        result._combine_weights = weights
                         result.num_tokens_per_rank = tensors["num_tokens_per_rank"]
                     else:
                         if runtime.ll_backend == "rdma":

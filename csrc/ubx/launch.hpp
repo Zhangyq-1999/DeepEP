@@ -14,16 +14,16 @@ inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uin
                                void* output, void* tiling, uint32_t pitch, void* deviceLengths)
 {
     std::string source;
-    const bool pair8 = world == 16U;
-    if (pair8) {
-        // Compile at most three capacity bands per shape. The live lengths
-        // select a common transport on device on every graph replay.
+    const bool ep16 = world == 16U;
+    if (ep16) {
+        // Capacity determines which kernels must be present. Live device
+        // lengths select the same transport on every rank at replay time.
         const uint32_t waves = pitch <= 16U ? 1U : pitch <= 384U ? 12U : 16U;
         std::string defines;
-        // These two codecs use eight BF16 inputs and a 4096-element row.
-        // Every shape retains the tiled path for arbitrary per-rank lengths.
+        // Other shapes use the general tiled kernel.
         if (bf16 && h == 4096 && k == 8 && ub_bytes >= 192U * 1024U) {
-            if (pitch > 16U) defines += "#define EP16_PACKED 1\n";
+            defines += "#define EP16_STRIPED 1\n";
+            if (pitch > UbxCombine::Pair8Layout::stripTokens) defines += "#define EP16_PACKED 1\n";
             if (pitch > 384U) defines += "#define EP16_NETWORK 1\n";
         }
         source = std::format(R"(
@@ -65,8 +65,9 @@ static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
     launch.stream = static_cast<aclrtStream>(stream);
     launch.num_blocks = cores;
     launch.num_ubuf_bytes = ub_bytes;
-    if (pair8) {
-        jit->launch(kernel, launch, comm, expert, destination, counts, relay, weights, output, bs, plan.capacityRows, pitch, deviceLengths);
+    if (ep16) {
+        jit->launch(kernel, launch, comm, expert, destination, counts, relay, weights, output, bs, plan.capacityRows,
+                    pitch, deviceLengths);
         return;
     }
     jit->launch(kernel, launch, comm, expert, destination, counts, weights, types, relay, mask, output, tiling,
