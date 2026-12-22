@@ -51,6 +51,23 @@ __simd_vf__ inline void ReadyRows(__ubuf__ uint32_t* result, __ubuf__ uint32_t* 
     asc_storealign(result, sum, asc_update_mask_b32(one));
 }
 
+template<bool First = false>
+__simd_vf__ inline void WeightedAdd(__ubuf__ float* dst, __ubuf__ Element* src, float weight)
+{
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    for (uint16_t i = 0; i < PayloadProbe::tileWidth / 64U; ++i) {
+        VectorElement packed;
+        vector_float x, sum, product, result;
+        asc_loadalign_unpack(packed, src + 64U * i);
+        ToFloat(x, packed, mask);
+        if constexpr (First) asc_duplicate_scalar(sum, 0.0f, mask);
+        else asc_loadalign(sum, dst + 64U * i);
+        asc_mul_scalar(product, x, weight, mask);
+        asc_add(result, sum, product, mask);
+        asc_storealign(dst + 64U * i, result, mask);
+    }
+}
+
 // With a two-slot queue, both rows are resident. Preserve the original FP32
 // addition order, including the subtotal calculated before these two rows.
 template<bool First = false>

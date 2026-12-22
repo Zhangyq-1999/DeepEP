@@ -10,18 +10,26 @@
 #endif
 
 namespace UbxCombine::Pair8 {
-// One 64-byte Dispatch vector per rank. Only the first 16 lanes are
-// initialized. Keep the VF load and both reduction outputs in separate lines.
+// Only the general tiled path uses the minimum to balance uneven batches.
+// With a packed specialization the tiled path runs only for high <= 16.
+#ifdef EP16_PACKED
+constexpr bool needMinLength = false;
+#else
+constexpr bool needMinLength = kWaves > 1U;
+#endif
 __simd_vf__ inline void LengthBounds(__ubuf__ uint32_t* table, __ubuf__ uint32_t* out)
 {
     uint32_t n = 16U, one = 1U;
     const auto active = asc_update_mask_b32(n);
     const auto first = asc_update_mask_b32(one);
-    vector_uint32_t values, low, high;
+    vector_uint32_t values, high;
     asc_loadalign(values, table);
-    asc_reduce_min(low, values, active);
+    if constexpr (needMinLength) {
+        vector_uint32_t low;
+        asc_reduce_min(low, values, active);
+        asc_storealign(out, low, first);
+    }
     asc_reduce_max(high, values, active);
-    asc_storealign(out, low, first);
     asc_storealign(out + 8U, high, first);
 }
 
@@ -85,7 +93,7 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
     const uint32_t own = params.GetValue(rank), peer = params.GetValue(rank ^ 8U);
     const uint32_t rows = needsRows ? uint32_t(last.GetValue(0U)) : 0U;
     UbxTransport::Sync<HardEvent::V_S>(7);
-    const uint32_t low = bounds.GetValue(0U), high = bounds.GetValue(8U);
+    const uint32_t high = bounds.GetValue(8U);
     if (high > pitch || own > bs) { Trap(); return; }
 
     const auto transport = Pair8Layout::SelectTransport(high, packed, network);
@@ -104,15 +112,16 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
             UbxTransport::Sync<HardEvent::S_MTE2>(7);
             if (high > Pair8Codec::tailFirst) {
                 Pair8Codec::CodecKernel<true> codec;
-                codec.Run(comm, expert, destinations, ids, output, own, peer, high, rows, weights, EP16_EXPERTS);
+                codec.Run(comm, expert, destinations, ids, output, own, peer, high, rows, weights);
             } else {
                 Pair8Codec::CodecKernel<false> codec;
-                codec.Run(comm, expert, destinations, ids, output, own, peer, high, rows, weights, EP16_EXPERTS);
+                codec.Run(comm, expert, destinations, ids, output, own, peer, high, rows, weights);
             }
             break;
         }
 #endif
         default: {
+            const uint32_t low = needMinLength ? bounds.GetValue(0U) : high;
             const auto schedule = Pair8Layout::MakeSchedule(own, peer, low, high);
             UbxTransport::Sync<HardEvent::S_MTE2>(7);
             Kernel compact(schedule, rows);

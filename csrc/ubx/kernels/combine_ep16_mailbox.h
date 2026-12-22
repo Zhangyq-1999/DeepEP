@@ -22,12 +22,11 @@ constexpr uint32_t kScanChunkRows = 256U;
 // Its internal ping-pong banks and control offsets are independent of MEM.
 constexpr uint64_t kUrmaBase = deep_ep::kEp16CombineUrmaBase;
 // Keep adjacent epochs disjoint even when successive calls change hidden size.
-constexpr uint32_t kMaxRowBytes = Pair8Layout::maxTile * 2U;
-constexpr uint64_t kDirectBankBytes = uint64_t(kMaxTokens) * kSlots * kMaxRowBytes;
-constexpr uint64_t kRelayBankBytes = uint64_t(kMaxTokens) * kSlots * kMaxRowBytes;
-constexpr uint64_t kStageBankBytes = uint64_t(kMaxTokens) * kMaxRowBytes;
-constexpr uint64_t kRetBankBytes = uint64_t(kMaxTokens) * kMaxRowBytes;
-constexpr uint64_t kExpertStageBankBytes = 7ULL * kStageRingRows * kMaxRowBytes;
+constexpr uint64_t kDirectBankBytes = uint64_t(kMaxTokens) * kSlots * kRowBytes;
+constexpr uint64_t kRelayBankBytes = uint64_t(kMaxTokens) * kSlots * kRowBytes;
+constexpr uint64_t kStageBankBytes = uint64_t(kMaxTokens) * kRowBytes;
+constexpr uint64_t kRetBankBytes = uint64_t(kMaxTokens) * kRowBytes;
+constexpr uint64_t kExpertStageBankBytes = 7ULL * kStageRingRows * kRowBytes;
 constexpr uint64_t kDirectOffset = 0ULL;
 constexpr uint64_t kRelayOffset = kDirectOffset + 2ULL * kDirectBankBytes;
 constexpr uint64_t kStageOffset = kRelayOffset + 2ULL * kRelayBankBytes;

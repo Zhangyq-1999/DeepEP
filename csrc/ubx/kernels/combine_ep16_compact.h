@@ -42,21 +42,6 @@ constexpr uint32_t maxTokens = deep_ep::kEp16MaxTokens, fragments = PayloadProbe
 constexpr uint32_t relayRow = maxTokens * slots, partialRow = 2 * relayRow;
 constexpr uint32_t kWaves = DEEPEP_PAIR8_WAVES;
 static_assert(kWaves >= 1U && kWaves <= (maxTokens + 31U) / 32U);
-// Two input slots alternate while the prior row is consumed by the vector pipe.
-__simd_vf__ inline void WeightedAdd(__ubuf__ float* dst, __ubuf__ Pair8Reduce::Element* src, float weight)
-{
-    const auto mask = asc_create_mask_b32(PAT_ALL);
-    for (uint16_t i = 0; i < hidden / 64; ++i) {
-        Pair8Reduce::VectorElement packed;
-        vector_float x, sum, product, result;
-        asc_loadalign_unpack(packed, src + 64U*i);
-        Pair8Reduce::ToFloat(x, packed, mask);
-        asc_loadalign(sum, dst + 64U*i);
-        asc_mul_scalar(product, x, weight, mask);
-        asc_add(result, sum, product, mask);
-        asc_storealign(dst + 64U*i, result, mask);
-    }
-}
 constexpr uint32_t maskClasses = kWaves + 1U;
 // Each 32 resident descriptors contributes one stable bitmap per class.
 __simd_vf__ inline void SendRowMasks(__ubuf__ uint32_t* out, __ubuf__ uint32_t* routes, uint32_t n,
@@ -145,7 +130,7 @@ public:
         counter.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(local + Pair8Layout::CounterOffset(core)));
         DataCopy(state, counter, 8U);
     }
-    __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR plan,
+    __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR ids,
                                GM_ADDR output, uint32_t bs, uint32_t rowLimit,
                                uint32_t peerBs, GM_ADDR weights)
     {
@@ -153,7 +138,6 @@ public:
         rank_ = args->rank;
         util_set_ffts_config(args->fftsVal);
         const uint32_t core = GetBlockIdx();
-        const uint32_t sender = core;
         ub_ = LocalTensor<uint8_t>(TPosition::VECCALC, 0U, arena);
         // Each core owns its counter. Only the next invocation reads it.
         auto state = ub_[bankScratch].ReinterpretCast<uint32_t>();
@@ -164,13 +148,12 @@ public:
         if (!generation_) generation_ = 2U;
         const uint32_t bank = generation_ & 1U;
         state.SetValue(0U, generation_);
-        asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID7);
-        asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID7);
+        UbxTransport::Sync<HardEvent::S_MTE3>(7);
         DataCopy(counter, state, 8U);
         base_ = Pair8Layout::BankOffset(bank);
         args_ = args;
-        routes_ = Pair8Layout::BankOffset(bank) + 4U * deep_ep::kPair8ShapeStripe;
-        ids_ = plan;
+        routes_ = base_ + 4U * deep_ep::kPair8ShapeStripe;
+        ids_ = ids;
         weights_ = weights;
         if (!core && bs) PublishRoutes(bs);
         if (core < senders) {
@@ -178,8 +161,8 @@ public:
             if (rows > rowLimit) { Trap(); return; } // Protect the expert allocation on a malformed handle.
             for (uint32_t i = 0; i < Pair8Layout::Tiles(rowHidden); ++i) {
                 column_ = i * hidden;
-                if (schedule_.prefetch) Send<true>(sender, expert, destinations, rows);
-                else Send<false>(sender, expert, destinations, rows);
+                if (schedule_.prefetch) Send<true>(core, expert, destinations, rows);
+                else Send<false>(core, expert, destinations, rows);
                 base_ += deep_ep::kPair8ShapeStripe;
             }
         } else {
@@ -270,7 +253,8 @@ private:
         expert.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(input));
         destinations.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(route));
         auto table = ub_[txLanes * packetBytes].ReinterpretCast<int32_t>();
-        for (uint32_t lane = 0; lane < txLanes; ++lane) SetFlag<HardEvent::MTE3_MTE2>(lane);
+        const uint32_t lanes = end - begin < txLanes ? end - begin : txLanes;
+        for (uint32_t lane = 0; lane < lanes; ++lane) SetFlag<HardEvent::MTE3_MTE2>(lane);
         constexpr uint32_t tileRows = prefetch ? Pair8Layout::tileRows : Pair8Layout::SendTileRows(kWaves);
         static_assert(txLanes * packetBytes + 12U * tileRows + (tileRows / 32U) * maskClasses * 32U <= bankScratch);
         const uint32_t activeClasses = schedule_.waves ? schedule_.waves - 1U : 0U;
@@ -309,7 +293,7 @@ private:
             if (hasPending_) PutPending();
             hasPending_ = false;
         }
-        for (uint32_t lane = 0; lane < txLanes; ++lane) WaitFlag<HardEvent::MTE3_MTE2>(lane);
+        for (uint32_t lane = 0; lane < lanes; ++lane) WaitFlag<HardEvent::MTE3_MTE2>(lane);
     }
     __aicore__ inline uint64_t CompactOffset(uint32_t row) const
     {
@@ -323,7 +307,6 @@ private:
         if (worker >= bs) return;
         Duplicate(ub_[zeros].ReinterpretCast<float>(), 0.0f, fragments * 8);
         UbxTransport::Sync<HardEvent::V_MTE3>(7);
-        UbxTransport::Sync<HardEvent::V_MTE2>(7);
         if (relayOnly) ReceiveIndependent<true>(worker, bs);
         else ReceiveIndependent<false>(worker, bs);
         queue_.Drain();
@@ -339,17 +322,15 @@ private:
         const uint16_t count = uint16_t(1U + (bs - 1U - worker) / workers);
         ReadRoutes<relay>(worker, workers, count);
         constexpr uint32_t live = 4U;
-        Context ctx[4];
-        const uint32_t width = live;
-        const uint32_t stop = bs;
+        Context ctx[live];
         for (uint32_t c = 0; c < live; ++c)
             ctx[c] = {worker + c * workers, 0U, c, false, true};
         bool pending;
         do {
             pending = false;
-            for (uint32_t c = 0; c < width; ++c) {
+            for (uint32_t c = 0; c < live; ++c) {
                 auto& x = ctx[c];
-                if (x.token >= stop) continue;
+                if (x.token >= bs) continue;
                 // Each context advances independently. Retrying an incomplete
                 // token must keep the same cached plan even if its peers finish.
                 const uint32_t offset = x.planIndex * 64U;
@@ -359,17 +340,17 @@ private:
                     x.remaining = relay ? masks >> 8U : masks & 255U;
                     x.needPartial = !relay && (masks >> 8U) != 0;
                     x.done = relay && !x.remaining;
-                    {
+                    if (!x.done) {
                         Duplicate(ub_[c*hidden*4].ReinterpretCast<float>(), 0.0f, hidden);
                         PipeBarrier<PIPE_V>();
                     }
                 }
-                if (!x.done) Advance(x, c, relay, offset, count);
+                if (!x.done) Advance(x, c, relay, offset);
                 if (x.done) {
                     x.token += 4U * workers;
                     x.planIndex += 4U;
                 }
-                pending |= x.token < stop;
+                pending |= x.token < bs;
             }
         } while (pending);
     }
@@ -415,11 +396,11 @@ private:
         queue_.WaitLoaded(lane);
         auto* sum = reinterpret_cast<__ubuf__ float*>(ub_[c*hidden*4].GetPhyAddr());
         auto* row = reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(ub_[inputs+lane*hidden*2].GetPhyAddr());
-            WeightedAdd(sum, row, w);
+        Pair8Reduce::WeightedAdd(sum, row, w);
         PipeBarrier<PIPE_V>();
         queue_.Release(lane);
     }
-    __aicore__ inline void Advance(Context& x, uint32_t c, bool relay, uint32_t offset, uint32_t count)
+    __aicore__ inline void Advance(Context& x, uint32_t c, bool relay, uint32_t offset)
     {
         auto info = ub_[meta + offset];
         GM_ADDR start = Address(rank_, ((relay ? relayRow : 0U)+x.token*slots)*wire);
@@ -427,12 +408,11 @@ private:
             // Only the first..last outstanding slots can participate. Escape
             // records use window-relative snapshot rows, weights use original k.
             const uint32_t firstRow = __builtin_ctz(x.remaining);
-            const uint32_t window = x.remaining;
-            const uint32_t rowCount = 32U - __builtin_clz(window) - firstRow;
+            const uint32_t rowCount = 32U - __builtin_clz(x.remaining) - firstRow;
             Probe(start + firstRow*wire, rowCount * fragments);
             const uint32_t ready = ub_[compare].ReinterpretCast<uint32_t>().GetValue(0) << firstRow;
             const uint32_t missing = x.remaining & ~ready;
-            uint32_t prefix = missing ? x.remaining & ((missing & (0U - missing)) - 1U) : x.remaining;
+            uint32_t prefix = x.remaining & ((missing & (0U - missing)) - 1U);
             x.remaining ^= prefix;
             // Probe while consuming the last ready DIRECT prefix. Accumulate
             // the subtotal last to preserve the original FP32 addition order.
@@ -454,7 +434,7 @@ private:
                 auto* sum = reinterpret_cast<__ubuf__ float*>(ub_[c*hidden*4].GetPhyAddr());
                 auto* lhs = reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(ub_[inputs+al*hidden*2].GetPhyAddr());
                 auto* rhs = reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(ub_[inputs+bl*hidden*2].GetPhyAddr());
-                    Pair8Reduce::AddTwo(sum, lhs, rhs, weights.GetValue(a), weights.GetValue(b));
+                Pair8Reduce::AddTwo(sum, lhs, rhs, weights.GetValue(a), weights.GetValue(b));
                 PipeBarrier<PIPE_V>();
                 queue_.Release(al);
                 queue_.Release(bl);
@@ -472,15 +452,13 @@ private:
             AddRow(c, Load<frame>(partial), 1.0f);
         }
         auto sum = ub_[c*hidden*4].ReinterpretCast<float>();
-        auto out = ub_[frame].ReinterpretCast<Pair8Reduce::Element>();
-            UbxTransport::Sync<HardEvent::MTE3_V>(7);
+        auto out = ub_[relay ? frame : outputScratch].ReinterpretCast<Pair8Reduce::Element>();
+        UbxTransport::Sync<HardEvent::MTE3_V>(7);
+        Cast(out, sum, RoundMode::CAST_RINT, hidden);
         if (relay) {
-            Cast(out, sum, RoundMode::CAST_RINT, hidden);
             PipeBarrier<PIPE_V>();
             PayloadProbe::Put(args_, rank_^8U, CompactOffset(partialRow+x.token), ub_[frame]);
         } else {
-            out = ub_[outputScratch].ReinterpretCast<Pair8Reduce::Element>();
-            Cast(out, sum, RoundMode::CAST_RINT, hidden);
             UbxTransport::Sync<HardEvent::V_MTE3>(7);
             DataCopy(output_[uint64_t(x.token) * rowHidden + column_], out.ReinterpretCast<uint16_t>(), ValidWidth());
         }

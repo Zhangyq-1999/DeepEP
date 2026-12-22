@@ -3,7 +3,6 @@
 #include <deep_ep/layout/ep/dispatch_ep16.hpp>
 
 namespace UbxCombine::Pair8Layout {
-constexpr uint32_t udmaScratchBytes = 256U;  // Up to three 64 B WQEs in the data-as-flag batch.
 // Subtotal staging follows the wave mailbox control and scan areas.
 constexpr uint64_t dafStageOffset = deep_ep::kEp16CombineUrmaBytes - (16ULL << 20U);
 constexpr uint32_t maxTile = 4096, slots = 8, contexts = 4;

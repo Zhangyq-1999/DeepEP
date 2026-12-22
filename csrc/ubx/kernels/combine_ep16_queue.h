@@ -13,10 +13,10 @@ __simt_vf__ __launch_bounds__(32) inline void MarkJoinedRows(
     uint32_t n, uint64_t epoch, uint64_t good)
 {
     const uint32_t lane = threadIdx.x;
-    bool fits = n <= kWaveTokens;
+    bool fits;
     if constexpr (Helper) {
-        fits = fits && __popc(uint32_t(good)) + __popc(uint32_t(good >> 32U)) == n;
-    } else if (fits) {
+        fits = __popc(uint32_t(good)) + __popc(uint32_t(good >> 32U)) == n;
+    } else {
         const auto lo = asc_ballot(lane < n && lengths[16U*lane] > WaveCodec::wireBytes - WaveCodec::body);
         const auto hi = asc_ballot(lane+32U < n && lengths[16U*(lane+32U)] > WaveCodec::wireBytes - WaveCodec::body);
         fits = !(lo | hi);
@@ -29,7 +29,6 @@ __simt_vf__ __launch_bounds__(32) inline void MarkJoinedRows(
             asc_atomic_or(bits + (bit >> 5U), 1U << (bit & 31U));
         }
     }
-    if (!lane) bits[16] = fits ? n : 0U;
 }
 
 __simt_vf__ __launch_bounds__(32) inline void ActiveSubtotals(
