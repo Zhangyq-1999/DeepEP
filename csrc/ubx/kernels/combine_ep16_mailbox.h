@@ -7,12 +7,12 @@ constexpr uint32_t kRowBytes = Pair8Layout::maxTile * 2U;
 constexpr uint32_t kMaxTokens = deep_ep::kEp16MaxTokens;
 constexpr uint32_t kSlots = 8U;
 constexpr uint32_t kWaveTokens = Pair8Layout::waveTokens;
+constexpr uint32_t kMaxWaveWrites = kWaveTokens * kSlots;
 constexpr uint32_t kMaxWaves = (kMaxTokens + kWaveTokens - 1U) / kWaveTokens;
 constexpr uint32_t kRanks = 16U;
 constexpr uint32_t kCores = 56U;
 constexpr uint32_t kReducers = 32U;
 constexpr uint32_t kLine = 32U;
-constexpr uint32_t kUrmaBatch = 32U;
 constexpr uint32_t kStageRingRows = 2048U;
 constexpr uint32_t kMaxMatched = kMaxTokens * kSlots * 2U;
 constexpr uint32_t kScanMaxPerReducer = 2048U;
@@ -44,8 +44,6 @@ static_assert(kExpertStageOffset + 2ULL * kExpertStageBankBytes <= kControlOffse
 static_assert(kScanDataOffset + 2ULL * kScanDataBankBytes <= kScanCompactOffset);
 static_assert(kScanCompactOffset + 2ULL * kScanCompactBankBytes <= Pair8Layout::dafStageOffset);
 constexpr uint64_t kEpochCtrl = 0ULL;
-// The epoch line is immutable until this AIV has retired its terminal CQE.
-constexpr uint64_t kEpochSrcCtrl = kEpochCtrl;
 constexpr uint64_t kWaveRelayCtrl = 32768ULL;
 constexpr uint64_t kWaveDirectCtrl = 65536ULL;
 constexpr uint64_t kWaveStage1Ctrl = 98304ULL;
@@ -142,10 +140,6 @@ struct Mailbox {
                (uint64_t(senderCore) * kStageRingRows + slot) * kRowBytes;
     }
     __aicore__ static constexpr uint64_t EpochOff(uint32_t c) { return kControlOffset + kEpochCtrl + uint64_t(c) * kLine; }
-    __aicore__ static constexpr uint64_t EpochSrcOff(uint32_t c)
-    {
-        return kControlOffset + kEpochSrcCtrl + uint64_t(c) * kLine;
-    }
     __aicore__ static constexpr uint64_t WaveRelayOff(uint32_t b, uint32_t sender, uint32_t w)
     {
         return kControlOffset + kWaveRelayCtrl + ((uint64_t(b) * kMaxWaves + w) * kRanks + sender) * kLine;

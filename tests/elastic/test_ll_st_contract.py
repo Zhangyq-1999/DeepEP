@@ -312,7 +312,7 @@ int main() {
     static_assert(U::kUrmaBase + kEp16CombineUrmaBytes == 8188U * mib);
     static_assert(kEp16FlagTailBytes == 4U * mib);
     static_assert(layout::kEp16MaxSlotBytes == 8704U);
-    static_assert(U::kUrmaBatch <= U::kMaxMatched);
+    static_assert(U::kMaxWaveWrites == 512U && U::kMaxWaveWrites <= U::kMaxMatched);
     static_assert(U::kScanChunkRows <= U::kScanMaxPerReducer);
     static_assert(U::kUbBytes <= 192U * 1024U);
     for (uint32_t m = 1U; m <= 512U; ++m)
@@ -419,7 +419,7 @@ int main() {
                         A::ExpertStageOff(b, 6U, 2047U) + U::kRowBytes});
     }
     control.push_back({A::EpochOff(0U), A::EpochOff(55U) + U::kLine});
-    static_assert(A::EpochSrcOff(0U) == A::EpochOff(0U));
+    static_assert(A::EpochOff(1U) - A::EpochOff(0U) == U::kLine);
     control.push_back({A::WaveRelayOff(0U, 0U, 0U), A::WaveRelayOff(1U, 15U, 7U) + U::kLine});
     control.push_back({A::WaveDirectOff(0U, 0U, 0U), A::WaveDirectOff(1U, 15U, 7U) + U::kLine});
     control.push_back({A::WaveStage1Off(0U, 0U), A::WaveStage1Off(1U, 7U) + U::kLine});

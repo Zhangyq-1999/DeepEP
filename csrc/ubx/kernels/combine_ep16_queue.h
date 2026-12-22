@@ -1,102 +1,52 @@
 // Copyright (c) 2026, Lu Lu
 #pragma once
-// Included inside UbxCombine::Pair8Urma. One sender owns one SQ for a tile.
-// The SO write at every wave boundary is a remote protocol message. Requesting
-// a local CQE for it is independent of the receiver's ready check.
-inline constexpr aclshmemx_udma_op_config_t kSoDefer{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_SO};
-constexpr uint32_t kMaxWaveWrites = kWaveTokens * kSlots;
-constexpr uint32_t kQueuePrefix = 4U * kWriteBytes; // RO, SO, SO+CQE, counters
-template<uint32_t Mode>
-__simt_vf__ __launch_bounds__(32) inline void BuildExpertWave(
-    __ubuf__ uint64_t* out, __ubuf__ const uint64_t* header, __ubuf__ const uint64_t* marker,
-    __ubuf__ const uint32_t* rows, uint64_t src, uint64_t dst, uint64_t ready, uint32_t n,
-      __ubuf__ const uint32_t* formats)
-{
-    const uint32_t lane = threadIdx.x;
-    for (uint32_t i = lane; i < n; i += 32U) {
-        auto* w = out + i * 8U;
-        w[0] = header[0];
-        w[1] = header[1];
-        w[2] = header[2];
-        w[3] = header[3];
-        w[4] = header[4];
-        const uint32_t row = rows[i];
-        w[5] = header[5] + dst + uint64_t(row & 4095U) * kRowBytes;
-        if constexpr (Mode != 0U) {
-            // The scratch is in SQ order, the format mask in destination order.
-            const uint32_t key = row & 511U;
-            const bool packed = Mode == 4U || (Mode >= 2U && ((formats[key >> 5U] >> (key & 31U)) & 1U));
-            w[6] = packed ? WaveCodec::wireBytes : kRowBytes;
-            w[7] = src + uint64_t(i) * kRowBytes;
-            continue;
-        }
-        w[6] = kRowBytes;
-        // Bucket order is unrelated to the original expert row order.
-        w[7] = src + uint64_t(row >> 12U) * kRowBytes;
-    }
-    if (lane < 8U) out[8U * n + lane] = marker[lane] + (lane == 5U ? ready : 0ULL);
-}
-// One warp per (source, receiver, plane, wave). The short path uses no
-// padding between rows. The last descriptor never includes the next bucket.
-static_assert(8 * WaveCodec::wireBytes <= 48U*1024U);
-__simt_vf__ __launch_bounds__(32) inline void PrepareJoined(
-    __ubuf__ uint64_t* out, __ubuf__ const uint64_t* header, __ubuf__ const uint64_t* marker,
-    uint64_t src, uint64_t dst, uint64_t ready, uint32_t rows)
-{
-    const uint32_t lane = threadIdx.x;
-    const uint32_t count = (rows + 8 - 1U) / 8;
-    for (uint32_t i = lane; i < count; i += 32U) {
-        auto* w = out + i*8U;
-#pragma unroll
-        for (uint32_t j = 0U; j < 5U; ++j) w[j] = header[j];
-        const uint32_t left = rows - i*8;
-        const uint32_t off = i*8*WaveCodec::wireBytes;
-        w[5] = header[5] + dst + off;
-        w[6] = (left < 8 ? left : 8)*WaveCodec::wireBytes;
-        w[7] = src + off;
-    }
-    if (lane < 8U) out[8U*count+lane] = marker[lane] + (lane == 5U ? ready : 0ULL);
-}
-// No DB has been rung. On an escape, replace the entire speculative image
-// with reads from the original expert tensor, including its sole SO suffix.
-template<bool FromHelper>
-__simt_vf__ __launch_bounds__(32) inline void FinishJoined(
-    __ubuf__ uint64_t* out, __ubuf__ const uint64_t* header, __ubuf__ const uint64_t* marker,
-    __ubuf__ const uint32_t* rows, __ubuf__ const uint16_t* status, __ubuf__ uint32_t* bitmap,
-    uint64_t expert, uint64_t dst, uint64_t ready, uint32_t n, uint64_t epoch, uint64_t packedMask)
+
+// One SQ owner per native peer or subtotal stream. The public aggregate
+// API requires 64 bytes of UB per operation, including the final submit.
+constexpr uint32_t kBatchOpBytes = 64U;
+inline constexpr aclshmemx_udma_op_config_t kRoDefer{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
+static_assert(kWaveTokens == 64U && kSlots == 8U);
+
+template<bool Helper>
+__simt_vf__ __launch_bounds__(32) inline void MarkJoinedRows(
+    __ubuf__ const uint32_t* rows, __ubuf__ const uint16_t* lengths, __ubuf__ uint32_t* bits,
+    uint32_t n, uint64_t epoch, uint64_t good)
 {
     const uint32_t lane = threadIdx.x;
     bool fits = n <= kWaveTokens;
-    if constexpr (FromHelper) {
-        // The producer sets exactly the bits for valid rows that fit. Never
-        // read local encoder status when another core wrote the payload.
-        fits = __popc(uint32_t(packedMask)) + __popc(uint32_t(packedMask >> 32U)) == n;
+    if constexpr (Helper) {
+        fits = fits && __popc(uint32_t(good)) + __popc(uint32_t(good >> 32U)) == n;
     } else if (fits) {
-        const auto a = asc_ballot(lane < n && status[16U*lane] > WaveCodec::wireBytes-WaveCodec::body);
-        const auto b = asc_ballot(lane+32U < n && status[16U*(lane+32U)] > WaveCodec::wireBytes-WaveCodec::body);
-        fits = !(a|b);
+        const auto lo = asc_ballot(lane < n && lengths[16U*lane] > WaveCodec::wireBytes - WaveCodec::body);
+        const auto hi = asc_ballot(lane+32U < n && lengths[16U*(lane+32U)] > WaveCodec::wireBytes - WaveCodec::body);
+        fits = !(lo | hi);
     }
-    auto* map = reinterpret_cast<__ubuf__ uint64_t*>(bitmap - 8U);
-    if (lane < 4U) map[lane] = lane == 0U ? epoch : lane == 1U ? uint64_t(fits) : 0ULL;
+    auto* meta = reinterpret_cast<__ubuf__ uint64_t*>(bits - 8U);
+    if (lane < 4U) meta[lane] = lane == 0U ? epoch : uint64_t(lane == 1U && fits);
     if (fits) {
         for (uint32_t i = lane; i < n; i += 32U) {
-            const uint32_t key = rows[i] & 511U;
-            asc_atomic_or(bitmap + (key >> 5U), 1U << (key & 31U));
+            const uint32_t bit = rows[i] & 511U;
+            asc_atomic_or(bits + (bit >> 5U), 1U << (bit & 31U));
         }
-    } else {
-        for (uint32_t i = lane; i < n; i += 32U) {
-            const uint32_t row = rows[i];
-            auto* w = out + i*8U;
-#pragma unroll
-            for (uint32_t j = 0U; j < 5U; ++j) w[j] = header[j];
-            w[5] = header[5] + dst + uint64_t(row & 4095U)*kRowBytes;
-            w[6] = kRowBytes;
-            w[7] = expert + uint64_t(row >> 12U)*kRowBytes;
-        }
-        if (lane < 8U) out[8U*n+lane] = marker[lane] + (lane == 5U ? ready : 0ULL);
     }
-    if (!lane) bitmap[16U] = fits ? n : 0U;
+    if (!lane) bits[16] = fits ? n : 0U;
 }
+
+__simt_vf__ __launch_bounds__(32) inline void ActiveSubtotals(
+    __ubuf__ const uint32_t* ids, __ubuf__ uint64_t* mask, uint32_t first, uint32_t n)
+{
+    const uint32_t lane = threadIdx.x;
+    bool a = false, b = false;
+#pragma unroll
+    for (uint32_t k = 0; k < kSlots; ++k) {
+        a |= lane < n && ids[16U * lane + 2U * k] - first < EP16_EXPERTS / 2U;
+        b |= lane + 32U < n && ids[16U * (lane + 32U) + 2U * k] - first < EP16_EXPERTS / 2U;
+    }
+    const uint32_t lo = asc_ballot(a);
+    const uint32_t hi = asc_ballot(b);
+    if (!lane) *mask = (uint64_t(hi) << 32U) | lo;
+}
+
 __simt_vf__ __launch_bounds__(32) inline void ReplicateSubtotal(
     __ubuf__ uint64_t* lines, uint64_t epoch, uint64_t raw)
 {
@@ -155,8 +105,8 @@ __simt_vf__ __launch_bounds__(256) inline void FoldJoined(
     line[1] = flags;
     line[0] = epoch;
 }
-// Only the two reserved 64-row FM spans use a local completion line.
-// Keep row order here. The SQ owner maps to destination bits once.
+// Compression helpers publish row-order bits. The SQ owner converts
+// them to destination slots once.
 __simt_vf__ __launch_bounds__(32) inline void PackFmStatus(
     __ubuf__ uint64_t* line, __ubuf__ const uint16_t* status, uint32_t n, uint64_t epoch)
 {
@@ -170,332 +120,85 @@ __simt_vf__ __launch_bounds__(32) inline void PackFmStatus(
         line[3] = 0;
     }
 }
-template<bool FromHelper>
-// A fallback reads immutable expert GM. No scalar flag controls a store.
-__simt_vf__ __launch_bounds__(32) inline void PatchExpertRows(
-    __ubuf__ uint64_t* out, __ubuf__ const uint32_t* rows, __ubuf__ const uint16_t* status,
-    __ubuf__ uint32_t* records, uint64_t expert, uint32_t begin, uint32_t end, uint64_t epoch, uint32_t n,
-      uint64_t packedMask)
-{
-    const uint32_t lane = threadIdx.x;
-    auto* header = reinterpret_cast<__ubuf__ uint64_t*>(records - 8U);
-    // One SIMT patch per bucket. Multiple keys can share the same mask word.
-    if (lane < 4U) header[lane] = lane == 0U ? epoch : 0ULL;
-    for (uint32_t group = 0; group < n; group += 32U) {
-        const uint32_t i = group + lane;
-        const bool fits = FromHelper ? ((packedMask >> i) & 1ULL) != 0U
-                                     : i < n && status[16U*i] <= WaveCodec::wireBytes - WaveCodec::body;
-        if (i >= n) continue;
-        const uint32_t row = rows[i];
-        if (fits) {
-            const uint32_t key = row & 511U;
-            asc_atomic_or(records + (key >> 5U), 1U << (key & 31U));
-        } else {
-            out[8U*i + 6U] = kRowBytes;
-            out[8U*i + 7U] = expert + uint64_t(row >> 12U)*kRowBytes;
-        }
-    }
-}
-// One lane owns two *adjacent token indices*, not the next two set bits.
-// The return arena is token-major at both ends. A hole must never be
-// overwritten or sent as part of the previous row, even on a masked replay.
-__simt_vf__ __launch_bounds__(32) inline void BuildReturnWave(
-    __ubuf__ uint64_t* out, __ubuf__ const uint64_t* header, __ubuf__ const uint64_t* marker,
-    __ubuf__ const uint32_t* plan, __ubuf__ uint32_t* stats, uint64_t src, uint64_t dst,
-    uint64_t ready, uint32_t n, uint32_t owner, uint64_t maskLine, uint64_t packedDelta)
-{
-    const uint32_t lane = threadIdx.x;
-    const uint32_t i = 2U * lane;
-    // Fold the two remote-presence tests into the existing WQE builder.
-    const uint32_t first = (1U - (owner >> 3U)) * (EP16_EXPERTS / 2U);
-    bool a = false, b = false;
-#pragma unroll
-    for (uint32_t k = 0; k < kSlots; ++k) {
-        a |= i < n && plan[16U * i + 2U * k] - first < EP16_EXPERTS / 2U;
-        b |= i + 1U < n && plan[16U * (i + 1U) + 2U * k] - first < EP16_EXPERTS / 2U;
-    }
-    const uint32_t even = asc_ballot(a);
-    const uint32_t odd = asc_ballot(b);
-    const uint32_t prior = (1U << lane) - 1U;
-    const uint32_t active = __popc(even) + __popc(odd);
-    // Coalesce only full waves in one format. Never transmit a hole.
-    if (active == 64U) {
-        if (lane == 0U) {
-            stats[0] = active;
-            stats[1] = 8U;
-        }
-        if (lane < 8U) {
-            auto* w = out + lane * 8U;
-            const uint32_t span = 8U * WaveCodec::wireBytes;
-            const uint64_t off = packedDelta + uint64_t(lane) * span;
-            w[0] = header[0];
-            w[1] = header[1];
-            w[2] = header[2];
-            w[3] = header[3];
-            w[4] = header[4];
-            w[5] = header[5] + dst + off;
-            w[6] = span;
-            w[7] = src + off;
-            out[64U + lane] = lane == 7U ? maskLine : lane == 6U ? 32ULL :
-                              marker[lane] + (lane == 5U ? ready : 0ULL);
-        }
-        return;
-    }
-    const uint32_t bb = active;
-    const uint32_t index = __popc(even & prior) + __popc(odd & prior);
-    if (lane == 0U) {
-        stats[0] = active;
-        stats[1] = bb;
-    }
-    // The immutable, local ready line already contains the epoch and raw
-    // exceptions for this wave. Reuse the existing ordered notification.
-    if (lane < 8U) out[8U * bb + lane] = lane == 7U ? maskLine : lane == 6U ? 32ULL :
-                                           marker[lane] + (lane == 5U ? ready : 0ULL);
-    const uint32_t entries = uint32_t(a) + uint32_t(b);
-    for (uint32_t j = 0U; j < entries; ++j) {
-        auto* w = out + 8U * (index + j);
-        const uint32_t token = i + uint32_t(!a) + j;
-        constexpr uint32_t bytes = WaveCodec::wireBytes;
-        const uint64_t off = packedDelta + uint64_t(token) * bytes;
-        w[0] = header[0];
-        w[1] = header[1];
-        w[2] = header[2];
-        w[3] = header[3];
-        w[4] = header[4];
-        w[5] = header[5] + dst + off;
-        w[6] = bytes;
-        w[7] = src + off;
-    }
-}
-// The writer reserves the complete batch before posting unsignaled work.
+
 class WaveQueue {
 public:
-    __aicore__ inline void Reserve(uint32_t slot, uint32_t maxBlocks)
+    __aicore__ inline WaveQueue(uint64_t base, uint32_t peer, uint32_t qp, LocalTensor<uint8_t> storage)
+        : base_(base), peer_(peer), qp_(qp), scratch_(reinterpret_cast<__ubuf__ uint8_t*>(storage.GetPhyAddr()))
+    {}
+
+    // The packed plane uses contiguous groups of up to eight rows. A bucket
+    // that fails compression reads the original expert rows without staging.
+    template<bool HasMap = false>
+    __aicore__ inline void Experts(__ubuf__ const uint32_t* rows, uint32_t n, uint64_t expert, uint64_t dst,
+                                   uint64_t epoch, uint64_t ready, uint64_t packedSrc = 0, uint64_t packedDst = 0)
     {
-        // Reserve a whole tile before the first unsignaled post. No credit
-        // poll is allowed between that post and its terminal SO checkpoint.
-        aclshmemi_udma_poll_cq_when_sq_overflow(state_, slot, qp_, maxBlocks);
-        if (!aclshmemi_udma_sq_has_credit(state_, maxBlocks)) { Trap(); return; }
-        head_ = state_->sq_head;
-        target_ = state_->cqe_cnt;
-    }
-    // Header fields depend on the peer, not on the selected row count.
-    // Preparation alone never consumes SQ space or issues a write.
-    template <bool PrepareOnly = false>
-    __aicore__ inline uint32_t Init(uint64_t base, uint64_t epochSrc, uint32_t peer, uint32_t qp,
-                                   LocalTensor<uint8_t> scratch, uint32_t maxBlocks)
-    {
-        static_assert(sizeof(aclshmemi_sqe_ctx_t) == 48U && sizeof(aclshmemi_sge_ctx_t) == 16U);
-        static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == kWriteBytes);
-        static_assert(kStageRingRows + 2U * kMaxWaves + ACLSHMEM_UDMA_AGGREGATE_CREDIT_GUARD <
-                      shm::UDMA_SQ_BASKBLK_CNT);
-        peer_ = peer;
-        qp_ = qp;
-        const uint32_t slot = aclshmemi_udma_compute_slot(peer, static_cast<uint32_t>(-1));
-        auto* info = aclshmemi_udma_qp_info_fetch();
-        ctx_ = aclshmemi_udma_get_qp_ctx(info, slot, qp);
-        state_ = reinterpret_cast<__gm__ aclshmemi_udma_queue_state_t*>(ctx_->state_addr);
-        if constexpr (!PrepareOnly) Reserve(slot, maxBlocks);
-        auto* memory = aclshmemi_udma_get_mem_info(info, slot, qp);
-        const aclshmemi_udma_addr_ctx_t translation{
-            reinterpret_cast<uint64_t>(aclshmemi_get_state()->heap_base), memory->addr};
-        auto* target = reinterpret_cast<__gm__ uint8_t*>(base);
-        hdr_ = reinterpret_cast<__ubuf__ uint64_t*>(scratch.GetPhyAddr());
-        out_ = hdr_ + kQueuePrefix / sizeof(uint64_t);
-        aclshmemi_udma_fill_sqe_base_ctx<uint8_t, aclshmemi_udma_opcode_t::UDMA_OP_WRITE,
-            __ubuf__ aclshmemi_sqe_ctx_t*, kRoDefer>(
-            reinterpret_cast<__ubuf__ aclshmemi_sqe_ctx_t*>(hdr_), target, memory, 0U, translation);
-        aclshmemi_udma_fill_sqe_base_ctx<uint8_t, aclshmemi_udma_opcode_t::UDMA_OP_WRITE,
-            __ubuf__ aclshmemi_sqe_ctx_t*, kSoDefer>(
-            reinterpret_cast<__ubuf__ aclshmemi_sqe_ctx_t*>(hdr_ + 8U), target, memory, 0U, translation);
-        aclshmemi_udma_fill_sqe_base_ctx<uint8_t, aclshmemi_udma_opcode_t::UDMA_OP_WRITE,
-            __ubuf__ aclshmemi_sqe_ctx_t*, kSoSubmit>(
-            reinterpret_cast<__ubuf__ aclshmemi_sqe_ctx_t*>(hdr_ + 16U), target, memory, 0U, translation);
-        hdr_[22] = sizeof(uint64_t);
-        hdr_[23] = epochSrc;
-        hdr_[14] = sizeof(uint64_t);
-        hdr_[15] = epochSrc;
-        // All waves reuse immutable SQ headers. The non-SIMT skew builder
-        // publishes its own scalar writes to the row list separately.
-        Fence<HardEvent::S_V>(EVENT_ID5);
-        return slot;
-    }
-    __aicore__ inline void Experts(__ubuf__ const uint32_t* rows, uint32_t n, uint64_t src,
-                                  uint64_t dst, uint64_t ready, bool last)
-    {
-        asc_vf_call<BuildExpertWave<0U>>(dim3(32), out_, hdr_, Marker(last), rows, src, dst, ready, n, rows);
-        blocks_ = n + 1U;
-    }
-    __aicore__ inline void Join(uint32_t n, uint64_t src, uint64_t dst, uint64_t ready, bool last)
-    {
-        asc_vf_call<PrepareJoined>(dim3(32), out_, hdr_, Marker(last), src, dst, ready,
-                                   n <= kWaveTokens ? n : 0U);
-    }
-    template<bool FromHelper = false>
-    __aicore__ inline void ResolveJoin(__ubuf__ const uint32_t* rows, __ubuf__ const uint16_t* status,
-        __ubuf__ uint32_t* bitmap, uint64_t expert, uint64_t dst, uint64_t ready, uint32_t n,
-        uint64_t epoch, uint64_t mask = 0ULL)
-    {
-        asc_vf_call<FinishJoined<FromHelper>>(dim3(32), out_, hdr_, hdr_ + (signal_ ? 16U : 8U), rows,
-                                              status, bitmap, expert, dst, ready, n, epoch, mask);
-    }
-    __aicore__ inline void PostJoined(uint32_t n, uint32_t packed)
-    {
-        const uint32_t count = packed ? (n + 8 - 1U)/8 : n;
-        target_ += uint32_t(signal_);
-        Post(0U, count+1U);
-    }
-    template<uint32_t Mode>
-    __aicore__ inline void Staged(__ubuf__ const uint32_t* rows, uint32_t n, uint64_t src,
-                                  uint64_t dst, uint64_t ready, __ubuf__ const uint32_t* formats,
-                                  bool last = false)
-    {
-        asc_vf_call<BuildExpertWave<Mode>>(dim3(32), out_, hdr_, Marker(last), rows, src, dst, ready, n, formats);
-        blocks_ = n + uint32_t(Mode != 3U);
-    }
-    template<bool FromHelper>
-    __aicore__ inline void Patch(__ubuf__ const uint32_t* rows, __ubuf__ const uint16_t* status,
-                                  __ubuf__ uint32_t* records, uint64_t expert, uint32_t begin, uint32_t end,
-                                  uint64_t epoch, uint32_t n,
-                                    uint64_t mask)
-    {
-        asc_vf_call<PatchExpertRows<FromHelper>>(dim3(32), out_, rows, status, records, expert, begin, end, epoch, n, mask);
-    }
-    __aicore__ inline uint32_t Returns(LocalTensor<uint32_t> plan, uint32_t n, uint64_t src,
-                                      uint64_t dst, uint64_t ready, bool last,
-                                      uint64_t maskLine, uint64_t packedDelta)
-    {
-        auto* stats = reinterpret_cast<__ubuf__ uint32_t*>(hdr_ + 24U);
-        Fence<HardEvent::MTE2_V>(EVENT_ID5);
-        asc_vf_call<BuildReturnWave>(dim3(32), out_, hdr_, Marker(last),
-            reinterpret_cast<__ubuf__ const uint32_t*>(plan.GetPhyAddr()), stats, src, dst, ready, n,
-            peer_, maskLine, packedDelta);
-        Fence<HardEvent::V_S>(EVENT_ID5);
-        blocks_ = stats[1] + 1U;
-        return stats[0];
-    }
-    // Returns already fenced V -> S. Only split runs crossing a format
-    // boundary. Short and raw use different planes AND different strides.
-    __aicore__ inline void RepairReturns(uint64_t raw, uint32_t active, uint64_t src,
-                                        uint64_t dst, uint64_t delta)
-    {
-        if (active == kWaveTokens) {
-            const uint64_t cuts = (raw ^ (raw << 1U)) & 0xfefefefefefefefeULL;
-            const uint32_t extra = __builtin_popcountll(cuts);
-            if (extra) {
-                // Move the ordered notification before reusing its old slot.
-#pragma unroll
-                for (uint32_t j = 0; j < 8U; ++j) out_[64U + 8U * extra + j] = out_[64U + j];
-                blocks_ += extra;
-            }
-            uint32_t next = 8U;
-            for (uint64_t todo = raw; todo;) {
-                const uint32_t first = __builtin_ctzll(todo) & ~7U;
-                todo &= ~(255ULL << first);
-                uint32_t starts = 1U | ((cuts >> first) & 255U);
-                do {
-                    const uint32_t pos = __builtin_ctz(starts);
-                    starts &= starts - 1U;
-                    const uint32_t t = first + pos;
-                    const bool plain = (raw >> t) & 1U;
-                    const uint32_t stride = plain ? kRowBytes : WaveCodec::wireBytes;
-                    const uint64_t off = (plain ? 0ULL : delta) + uint64_t(t) * stride;
-                    auto* w = out_ + 8U * (pos ? next++ : first / 8U);
-                    if (pos) {
-#pragma unroll
-                        for (uint32_t j = 0; j < 5U; ++j) w[j] = hdr_[j];
-                    }
-                    w[5] = hdr_[5] + dst + off;
-                    w[6] = (__builtin_ctz(starts | 256U) - pos) * stride;
-                    w[7] = src + off;
-                } while (starts);
+        aclshmemx_submit_state_t batch{};
+        if (HasMap && packedSrc) {
+            for (uint32_t i = 0; i < n; i += 8U) {
+                const uint32_t len = n - i < 8U ? n - i : 8U;
+                const uint64_t off = uint64_t(i) * WaveCodec::wireBytes;
+                Append(batch, packedSrc + off, packedDst + off, len * WaveCodec::wireBytes);
             }
         } else {
-            // Sparse descriptors are already one per live token, in token order.
-            for (uint32_t i = 0; i < active && raw; ++i) {
-                auto* w = out_ + 8U * i;
-                const uint32_t t = (w[7] - src - delta) / WaveCodec::wireBytes;
-                if ((raw >> t) & 1U) {
-                    w[5] = hdr_[5] + dst + uint64_t(t) * kRowBytes;
-                    w[6] = kRowBytes;
-                    w[7] = src + uint64_t(t) * kRowBytes;
-                    raw &= raw - 1U;
-                }
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t key = rows[i];
+                Append(batch, expert + uint64_t(key >> 12U) * kRowBytes,
+                       dst + uint64_t(key & 4095U) * kRowBytes, kRowBytes);
             }
         }
+        // SO orders the deferred puts. The format map and locally encoded
+        // rows use MTE3, so finish those copies before submitting this batch.
+        if constexpr (HasMap) WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
+        Commit(batch, epoch, ready, sizeof(uint64_t));
     }
-    // Returns waited for V -> S before reading the descriptor count. Order
-    // that list and any scalar edits with one S -> MTE3 edge before SQ copy.
-    __aicore__ inline void SubmitReturns()
+
+    __aicore__ inline void Returns(uint64_t active, uint64_t raw, uint64_t src, uint64_t dst, uint64_t delta,
+                                  uint64_t maskLine, uint64_t ready)
     {
-        Fence<HardEvent::S_MTE3>(EVENT_ID5);
-        target_ += uint32_t(signal_);
-        Post(0U, blocks_);
+        aclshmemx_submit_state_t batch{};
+        for (uint64_t todo = active; todo; ) {
+            const uint32_t t = __builtin_ctzll(todo);
+            const uint32_t len = active == ~0ULL ? DenseRun(raw, t) : 1U;
+            const bool plain = (raw >> t) & 1U;
+            const uint32_t stride = plain ? kRowBytes : WaveCodec::wireBytes;
+            const uint64_t off = (plain ? 0ULL : delta) + uint64_t(t) * stride;
+            Append(batch, src + off, dst + off, len * stride);
+            todo &= ~(((1ULL << len) - 1ULL) << t);
+        }
+        // An empty wave still publishes its epoch and fallback bits.
+        Commit(batch, maskLine, ready, kLine);
     }
-    // Patch -> map copy already fenced V_MTE3. Post retires the payload,
-    // map and SQ writes before DB. Only the suffix includes the SO.
-    __aicore__ inline void PostPrepared(uint32_t begin, uint32_t end)
-    {
-        const bool suffix = end + 1U == blocks_;
-        target_ += uint32_t(suffix && signal_);
-        Post(begin, end - begin + uint32_t(suffix));
-    }
-    // Wave zero can expose a ready prefix while its stager is still busy.
-    // The marker is always the very last BB, including for empty waves.
-    __aicore__ inline void PostPrefix(uint32_t begin, uint32_t end)
-    {
-        Fence<HardEvent::V_MTE3>(EVENT_ID5);
-        Post(begin, end - begin);
-    }
-    __aicore__ inline void Submit(uint32_t begin = 0U)
-    {
-        Fence<HardEvent::V_MTE3>(EVENT_ID5);
-        target_ += uint32_t(signal_);
-        Post(begin, blocks_ - begin);
-    }
-    __aicore__ inline void Complete()
-    {
-        Quiet();
-    }
+
     __aicore__ inline void Quiet()
     {
         aclshmemx_udma_qp_quiet(peer_, qp_);
     }
+
 private:
-    __aicore__ inline __ubuf__ const uint64_t* Marker(bool last)
+    // Stop at a format change or the next eight-row boundary.
+    __aicore__ static inline uint32_t DenseRun(uint64_t raw, uint32_t token)
     {
-        signal_ = last;
-        return hdr_ + (signal_ ? 16U : 8U);
+        const uint32_t span = 8U - (token & 7U);
+        const uint32_t bits = uint32_t(raw >> token);
+        return __builtin_ctz((bits ^ (0U - (bits & 1U))) | (1U << span));
     }
-    __aicore__ inline void Copy(uint32_t index, uint32_t start, uint32_t blocks)
+
+    __aicore__ inline void Append(aclshmemx_submit_state_t& batch, uint64_t src, uint64_t dst, uint32_t bytes)
     {
-        LocalTensor<uint8_t> view;
-        view.address_.logicPos = static_cast<uint8_t>(TPosition::VECOUT);
-        view.address_.bufferAddr = reinterpret_cast<uint64_t>(out_ + start * 8U);
-        aclshmemi_udma_copy_wqe_from_ub_async(
-            reinterpret_cast<__gm__ uint8_t*>(ctx_->buf_addr + uint64_t(index) * kWriteBytes),
-            view, blocks * kWriteBytes, EVENT_ID5);
+        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kRoDefer>(
+            reinterpret_cast<__gm__ uint8_t*>(base_ + dst), reinterpret_cast<__gm__ uint8_t*>(src),
+            scratch_, bytes, peer_, qp_, EVENT_ID5, aclshmemx_defer_t(batch));
     }
-    __aicore__ inline void Post(uint32_t begin, uint32_t count)
+
+    __aicore__ inline void Commit(aclshmemx_submit_state_t& batch, uint64_t src, uint64_t dst, uint32_t bytes)
     {
-        const uint32_t index = head_ % shm::UDMA_SQ_BASKBLK_CNT;
-        const uint32_t room = shm::UDMA_SQ_BASKBLK_CNT - index;
-        const uint32_t first = count < room ? count : room;
-        Copy(index, begin, first);
-        if (first != count) {
-            aclshmemi_udma_wait_wqe_copy_from_ub(EVENT_ID5);
-            Copy(0U, begin + first, count - first);
-        }
-        // Publish state while MTE3 copies the last span. Ring once after
-        // both spans, even if a two-BB descriptor straddles the SQ boundary.
-        head_ += count;
-        aclshmemi_udma_publish_queue_state(state_, head_, target_);
-        aclshmemi_udma_wait_wqe_copy_from_ub(EVENT_ID5);
-        aclshmemi_udma_ring_sq_doorbell(head_, ctx_);
+        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_SO>(
+            reinterpret_cast<__gm__ uint8_t*>(base_ + dst), reinterpret_cast<__gm__ uint8_t*>(src),
+            scratch_, bytes, peer_, qp_, EVENT_ID5, aclshmemx_submit_t(batch));
     }
-    __gm__ aclshmemi_udma_wq_ctx_t* ctx_;
-    __gm__ aclshmemi_udma_queue_state_t* state_;
-    __ubuf__ uint64_t *hdr_, *out_;
-    uint32_t peer_, qp_, head_, target_, blocks_;
-    bool signal_;
+
+    uint64_t base_;
+    uint32_t peer_, qp_;
+    __ubuf__ uint8_t* scratch_;
 };

@@ -48,9 +48,6 @@ __aicore__ inline bool RoceWriter(uint32_t core)
     return core >= 48U;
 }
 constexpr uint32_t kSecondNic = kMaxWaves - 2U;
-inline constexpr aclshmemx_udma_op_config_t kRoDefer{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
-inline constexpr aclshmemx_udma_op_config_t kRoSubmit{1U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
-inline constexpr aclshmemx_udma_op_config_t kSoSubmit{1U, 0U, 0U, ACLSHMEMX_UDMA_ODR_SO};
 __simd_vf__ inline void WeightedAdd(__ubuf__ float* dst, __ubuf__ Pair8Reduce::Element* src, float weight)
 {
     const auto mask = asc_create_mask_b32(PAT_ALL);
@@ -93,81 +90,6 @@ __aicore__ inline void WriteMarker(LocalTensor<uint64_t> scratch, uint64_t dst, 
     DataCopy(Gm<uint64_t>(dst, true), scratch, 4U);
     Fence<HardEvent::MTE3_S>(EVENT_ID6);
 }
-class UrmaBatch {
-public:
-    __aicore__ inline void Init(uint64_t base, uint32_t rank, uint32_t core, uint32_t qp, LocalTensor<uint8_t> scratch)
-    {
-        base_ = base;
-        rank_ = rank;
-        core_ = core;
-        qp_ = qp;
-        scratch_ = scratch;
-    }
-    __aicore__ inline void EnqueuePut(uint32_t peer, uint64_t offset, uint64_t source, uint32_t bytes)
-    {
-        if (peer >= kRanks || peer == rank_) { Trap(); return; }
-        if (held_ && peer != peer_) FlushBatch();
-        if (held_) PostDefer();
-        peer_ = peer;
-        offset_ = offset;
-        source_ = source;
-        bytes_ = bytes;
-        held_ = true;
-        if (state_.pending_count + 1U == kUrmaBatch) FlushBatch();
-    }
-    __aicore__ inline void FlushBatch()
-    {
-        if (!held_) return;
-        PostSubmit();
-        used_[peer_] = true;
-        held_ = false;
-    }
-    __aicore__ inline void PublishWave(uint32_t peer, uint64_t offset)
-    {
-        FlushBatch();
-        aclshmemx_udma_qp_put_nbi<uint64_t, PIPE_MTE3, kSoSubmit>(
-            reinterpret_cast<__gm__ uint64_t*>(base_ + offset),
-            reinterpret_cast<__gm__ uint64_t*>(base_ + kControlOffset + kEpochSrcCtrl + uint64_t(core_) * kLine),
-            reinterpret_cast<__ubuf__ uint64_t*>(scratch_.GetPhyAddr()),
-            1U, peer, qp_, EVENT_ID5);
-        used_[peer] = true;
-    }
-    __aicore__ inline void QuietAll()
-    {
-        FlushBatch();
-        for (uint32_t p = 0; p < kRanks; ++p) {
-            if (used_[p]) {
-                aclshmemx_udma_qp_quiet(p, qp_);
-                used_[p] = false;
-            }
-        }
-    }
-private:
-    __aicore__ inline void PostDefer()
-    {
-        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kRoDefer>(
-            reinterpret_cast<__gm__ uint8_t*>(base_ + offset_),
-            reinterpret_cast<__gm__ uint8_t*>(source_),
-            reinterpret_cast<__ubuf__ uint8_t*>(scratch_.GetPhyAddr()),
-            bytes_, peer_, qp_, EVENT_ID5, aclshmemx_defer_t(state_));
-    }
-    __aicore__ inline void PostSubmit()
-    {
-        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kRoSubmit>(
-            reinterpret_cast<__gm__ uint8_t*>(base_ + offset_),
-            reinterpret_cast<__gm__ uint8_t*>(source_),
-            reinterpret_cast<__ubuf__ uint8_t*>(scratch_.GetPhyAddr()),
-            bytes_, peer_, qp_, EVENT_ID5, aclshmemx_submit_t(state_));
-    }
-    aclshmemx_submit_state_t state_{};
-    uint64_t base_ = 0ULL;
-    uint32_t rank_ = 0U, core_ = 0U, qp_ = 0U;
-    uint32_t peer_ = 0U, bytes_ = 0U;
-    uint64_t offset_ = 0ULL, source_ = 0ULL;
-    bool held_ = false;
-    bool used_[kRanks]{};
-    LocalTensor<uint8_t> scratch_;
-};
 // One warp, one owner. Both sources preserve the original expert row order
 // within a wave so the sender and the independent URMA stager agree on slots.
 static_assert(kReducers == 32U && kScanCompactStride == 32U && kMaxWaves == 8U && kWaveTokens == 64U);
@@ -403,11 +325,6 @@ __simt_vf__ __launch_bounds__(32) inline void ReadDirectory(
     }
     if (lane == 31U) totals[0] = packed;
 }
-// The return plan is immutable. Prepare the addresses before the partial
-// wave is ready, but submit payload WQEs only after observing the ready marker.
-constexpr uint32_t kWriteBytes = 64U;
-constexpr uint32_t kReturnScratchBytes = (kWaveTokens + 2U) * kWriteBytes + kLine;
-static_assert(kWaveTokens == 64U);
 #include <ubx/kernels/combine_ep16_queue.h>
 // SHMEM writes the first unsignaled descriptor and the last signaled one.
 // Only the interior descriptors differ by sequence, owner and addresses.
@@ -460,7 +377,7 @@ class Kernel : private Mailbox {
     // Shared control UB offsets (for senders / stagers / coordinator)
     static constexpr uint32_t kMarkerUb = 0U;
     static constexpr uint32_t kStatusUb = 64U; // up to 2048 B
-    static constexpr uint32_t kWqeScratchUb = 2560U; // 2048 B (32 * 64), 512B-aligned
+    static constexpr uint32_t kBatchUb = 2560U;
     static constexpr uint32_t kPayloadUb = 4608U; // 2 ping-pong banks * 4 * kRowBytes (<= 65536 B)
     static constexpr uint32_t kRouteTileUb = 70144U; // compact slices
     static constexpr uint32_t kSizesUb = kRouteTileUb + kReducers * kScanCompactStride * 4U;
@@ -468,14 +385,12 @@ class Kernel : private Mailbox {
     static constexpr uint32_t kSkewUb = kMatchedUb + kMaxMatched * 4U; // one owner on overflow
     static_assert(kSizesUb + kScanChunkRows * 4U <= kMatchedUb);
     static_assert(kMaxWaves <= kScanChunkRows);
-    static constexpr uint32_t kStage1PlanUb = 4608U;
-    static constexpr uint32_t kReturnWqeUb = kStage1PlanUb + kWaveTokens * 64U;
-    // On senders 0..2 the first mesh wave finishes before descriptor construction.
-    // The immutable header stays below the mesh payload scratch throughout.
-    static_assert(kWqeScratchUb + kQueuePrefix <= kPayloadUb);
-    static_assert(kWqeScratchUb + kQueuePrefix + (kMaxWaveWrites + 1U) * kWriteBytes <= kRouteTileUb);
-    static_assert(kReturnWqeUb + kQueuePrefix + (kWaveTokens + 1U) * kWriteBytes <= kRouteTileUb);
-    static_assert(kReturnWqeUb % 512U == 0 && kReturnWqeUb + kReturnScratchBytes <= kRouteTileUb);
+    static constexpr uint32_t kStage1IdsUb = 4608U;
+    static constexpr uint32_t kReturnBatchUb = kStage1IdsUb + kWaveTokens * 64U;
+    // The largest bucket can hold all eight slots of each token. The
+    // final SO ready is part of that same batch, even for an empty bucket.
+    static_assert(kBatchUb + (kMaxWaveWrites + 1U) * kBatchOpBytes <= kRouteTileUb);
+    static_assert(kReturnBatchUb + (kWaveTokens + 1U) * kBatchOpBytes <= kRouteTileUb);
     static_assert(kSkewUb + kMaxTokens * kSlots * 4U <= kUbBytes);
     // Reuse the payload area before the first transfer, with no extra arena.
     static constexpr uint32_t kLocalRows = 5120U;
@@ -860,7 +775,7 @@ private:
     __aicore__ inline uint32_t WaitClosCounts(uint32_t peer)
     {
         constexpr uint32_t tmp = kStatusUb + kReducers * 64U;
-        static_assert(tmp + kLine <= kWqeScratchUb);
+        static_assert(tmp + kLine <= kBatchUb);
         auto meta = ub_[kStatusUb].ReinterpretCast<uint64_t>();
         auto totals = ub_[tmp].ReinterpretCast<uint32_t>();
         const uint64_t addr = base_ + ScanMetaOff(bank_, 0U);
@@ -1185,33 +1100,8 @@ private:
             else RunOffload<true>(expertAddr, senderCore, m, routes, rowLimit);
         }
     }
-    template <bool Direct>
-    __aicore__ inline void SubmitExpertWave(WaveQueue& queue, LocalTensor<uint64_t> marker,
-                                           __ubuf__ const uint32_t* rows, uint32_t count,
-                                           uint32_t slot, uint32_t w, bool last)
-    {
-        const uint64_t dst = Direct ? DirectOff(bank_, 0U, 0U) : RelayOff(bank_, 0U, 0U);
-        const uint64_t ready = Direct ? WaveDirectOff(bank_, rank_, w) : WaveRelayOff(bank_, rank_, w);
-        queue.Experts(rows, count, expertBase_, dst, ready, last);
-        queue.Submit();
-    }
     static constexpr uint32_t kDirectMapUb = kSkewUb + kCodecSlots * kCodecSlotBytes;
     static_assert(kDirectMapUb + kNicMapBytes <= kUbBytes - 512U);
-    static_assert(2U * kWaveTokens + 2U * kMaxWaveWrites <= kStageRingRows);
-    __aicore__ inline void StageRaw(GlobalTensor<uint16_t>& expert, __ubuf__ const uint32_t* rows,
-                                    uint64_t dst, uint32_t n)
-    {
-        for (uint32_t i = 0; i < n; ++i) {
-            const auto slot = i % kCodecSlots;
-            const auto ev = static_cast<event_t>(slot);
-            auto raw = ub_[kSkewUb + slot * kCodecSlotBytes].ReinterpretCast<uint16_t>();
-            if (i >= kCodecSlots) WaitFlag<HardEvent::MTE3_MTE2>(ev);
-            ReadExpert(raw, expert, rows[i] >> 12U);
-            Fence<HardEvent::MTE2_MTE3>(ev);
-            DataCopy(Gm<uint16_t>(dst + uint64_t(i) * kRowBytes, true), raw, kHidden);
-            if (i + kCodecSlots < n) SetFlag<HardEvent::MTE3_MTE2>(ev);
-        }
-    }
     static constexpr uint32_t kSupplyMap = kNicMapBytes;
     static constexpr uint64_t kJoined = kExpertStageOffset + 2ULL*kExpertStageBankBytes;
     static constexpr uint32_t kJoinedRows = 7U*kWaveTokens;
@@ -1231,7 +1121,7 @@ private:
     {
         return kJoined + uint64_t((plane*kMaxWaves + w)*kJoinedRows + row)*WaveCodec::wireBytes;
     }
-    static_assert(kDirectMapUb + kSupplyMap + kLine + kMaxWaveWrites * 32U <= kUbBytes - 512U);
+    static_assert(kDirectMapUb + kSupplyMap + kLine + kWaveTokens * kLine <= kUbBytes - 512U);
     // Private producer/owner lines in the gap after the four format planes.
     static constexpr uint64_t kFmDone = kControlOffset + 416U * 1024U;
     static_assert(kControlOffset + kNicMapCtrl + 4U*kMaxWaves*kMapStride*kNicMapBytes <= kFmDone);
@@ -1243,21 +1133,49 @@ private:
     {
         return (2U + (relay ? kMaxWaves : 0U) + w)*kWaveTokens;
     }
-    static constexpr uint32_t kBuckets = 7U * kMaxWaves
-        ;
+    static constexpr uint32_t kBuckets = 7U * kMaxWaves;
     static_assert(kFmDone + 2U * kBuckets * kLine <= kScanDataOffset);
     __aicore__ inline uint32_t ProducerIndex(uint32_t owner, uint32_t w) const
     {
         return bank_ * kBuckets + owner * kMaxWaves + w;
     }
-    __aicore__ inline uint64_t ProducerSrc(uint32_t owner, uint32_t w) const
-    {
-        return base_ + ExpertStageOff(bank_, owner % 7U, JoinedStageRow(owner >= 7U, w));
-    }
     __aicore__ inline uint64_t ProducerDone(uint32_t owner, uint32_t w) const
     {
         return base_ + kFmDone + uint64_t(ProducerIndex(owner, w)) * kLine;
     }
+
+    __aicore__ inline void EncodeRows(__ubuf__ const uint32_t* rows, uint32_t n, uint64_t src,
+                                     __ubuf__ uint16_t* status)
+    {
+        GlobalTensor<uint16_t> expert;
+        expert.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertBase_));
+        for (uint32_t i = 0U; i <= n; ++i) {
+            if (i < n) {
+                const auto slot = i % kCodecSlots;
+                const auto ev = static_cast<event_t>(slot);
+                auto raw = ub_[kSkewUb + slot * kCodecSlotBytes];
+                if (i >= kCodecSlots) {
+                    WaitFlag<HardEvent::MTE3_MTE2>(ev);
+                }
+                ReadExpert(raw.ReinterpretCast<uint16_t>(), expert, rows[i] >> 12U);
+                Fence<HardEvent::MTE2_V>(ev);
+                auto* in = reinterpret_cast<__ubuf__ uint8_t*>(raw.GetPhyAddr());
+                WaveCodec::Encode<true>(in, in + kRowBytes, reinterpret_cast<__ubuf__ uint32_t*>(status) + 8U*i);
+                SetFlag<HardEvent::V_MTE3>(ev);
+            }
+            if (i == 0U) continue;
+            const uint32_t j = i - 1U;
+            const auto slot = j % kCodecSlots;
+            const auto ev = static_cast<event_t>(slot);
+            auto raw = ub_[kSkewUb + slot * kCodecSlotBytes];
+            auto packet = raw[kRowBytes];
+            auto gm = Gm<uint8_t>(src + uint64_t(j)*WaveCodec::wireBytes, true);
+            WaitFlag<HardEvent::V_MTE3>(ev);
+            DataCopy(gm, packet, WaveCodec::wireBytes);
+            if (j + kCodecSlots < n) SetFlag<HardEvent::MTE3_MTE2>(ev);
+        }
+    }
+
     __aicore__ inline void PrepareDirect()
     {
         const uint32_t owner = ProducerOwner(core_);
@@ -1270,160 +1188,93 @@ private:
         const bool first = OffloadFirst(peer, sizes.GetValue(FirstNicWave()) >> 16U);
         const bool second = first && OffloadPrevious(peer, sizes.GetValue(SecondNicWave()) >> 16U);
         todo &= ~((uint32_t(first) << FirstNicWave()) | (uint32_t(second) << SecondNicWave()));
-        WaveQueue unused;
+        static_assert(kFinalInputsEnd + kMaxWaves * kLine <= kUbBytes - 512U);
+        auto* status = reinterpret_cast<__ubuf__ uint16_t*>(ub_[kDirectMapUb + kSupplyMap + kLine].GetPhyAddr());
         while (todo) {
             const uint32_t w = __builtin_ctz(todo);
             todo &= todo - 1U;
             const uint32_t n = sizes.GetValue(w) >> 16U;
             if (!n || n > kWaveTokens) continue;
-            Supply<false, true>(unused, rows + (2U*w + 1U)*kMaxWaveWrites, n,
-                                ProducerSrc(owner, w), 0U, 0U, w, false);
+            const uint64_t src = base_ + ExpertStageOff(bank_, owner, JoinedStageRow(false, w));
+            EncodeRows(rows + (2U * w + 1U) * kMaxWaveWrites, n, src, status);
+            // A separate line per wave keeps the previous ticket immutable
+            // while its MTE3 copy overlaps the next encode.
+            auto ticket = ub_[kFinalInputsEnd + w * kLine].ReinterpretCast<uint64_t>();
+            PipeBarrier<PIPE_V>();
+            asc_vf_call<PackFmStatus>(dim3(32), reinterpret_cast<__ubuf__ uint64_t*>(ticket.GetPhyAddr()),
+                                      status, n, epoch_);
+            Fence<HardEvent::V_MTE3>(EVENT_ID6);
+            Fence<HardEvent::MTE3_S>(EVENT_ID6);
+            DataCopy(Gm<uint64_t>(ProducerDone(owner, w), true), ticket, 4U);
         }
     }
-    template<bool Relay, bool Produce = false, bool Consume = false>
-    __aicore__ inline void Supply(WaveQueue& queue, __ubuf__ const uint32_t* rows, uint32_t n,
-                                  uint64_t src, uint64_t dst, uint64_t ready, uint32_t w, bool last)
+
+    template<bool Relay, bool Helper = false>
+    __aicore__ inline void SendJoined(WaveQueue& queue, __ubuf__ const uint32_t* rows, uint32_t n, uint32_t w)
     {
-        GlobalTensor<uint16_t> expert;
-        expert.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertBase_));
+        const uint32_t plane = bank_ + (Relay ? 2U : 0U);
+        const uint32_t writer = core_ < 3U ? core_ + 4U : rank_ & 3U;
+        const uint64_t src = base_ + ExpertStageOff(bank_, core_, JoinedStageRow(Relay, w));
+        const uint64_t dst = Relay ? RelayOff(bank_, 0U, 0U) : DirectOff(bank_, 0U, 0U);
+        const uint64_t ready = Relay ? WaveRelayOff(bank_, rank_, w) : WaveDirectOff(bank_, rank_, w);
         auto map = ub_[kDirectMapUb].ReinterpretCast<uint64_t>();
         auto* words = reinterpret_cast<__ubuf__ uint32_t*>(map.GetPhyAddr()) + 8U;
         auto* status = reinterpret_cast<__ubuf__ uint16_t*>(ub_[kDirectMapUb + kSupplyMap + kLine].GetPhyAddr());
-        const auto remote = NicMapOff(bank_ + (Relay ? 2U : 0U), w, core_ < 3U ? core_ : rank_)
-                          + (core_ < 3U ? 4U * kNicMapBytes : 0U);
-        const uint64_t target = Produce ? 0ULL : PeerUrmaBase(PeerForSender(core_)) + remote;
-        // A private ticket per wave prevents a following encode from changing
-        // the source of an outstanding marker copy. Producers never touch SQ UB.
-        static_assert(kFinalInputsEnd + kMaxWaves*kLine <= kUbBytes - 512U);
-        auto ticket = ub_[Produce ? kFinalInputsEnd + w*kLine : kDirectMapUb + kSupplyMap].ReinterpretCast<uint64_t>();
         uint64_t mask = 0;
-        if constexpr (!Produce) {
-        const uint32_t writer = core_ < 3U ? core_ + 4U : rank_ & 3U;
-        queue.Join(n, src, JoinedOff(bank_ + (Relay ? 2U : 0U), w, writer*kWaveTokens), ready, last);
+        if constexpr (Helper) {
+            auto ticket = ub_[kDirectMapUb + kSupplyMap].ReinterpretCast<uint64_t>();
+            do {
+                ReadGm(ticket, ProducerDone(core_, w), kLine);
+            } while (ticket.GetValue(0U) != epoch_);
+            mask = ticket.GetValue(1U);
+        } else if (n <= kWaveTokens) {
+            EncodeRows(rows, n, src, status);
         }
-        // The empty-wave case still has one SO descriptor and an empty map.
-        uint32_t begin = 0U;
-        do {
-            const uint32_t end = n;
-            if constexpr (Consume) {
-                const uint64_t addr = ProducerDone(core_ + (Relay ? 7U : 0U), w);
-                do {
-                    ReadGm(ticket, addr, kLine);
-                } while (ticket.GetValue(0U) != epoch_);
-                mask = ticket.GetValue(1U);
-            } else if (n <= kWaveTokens)
-            for (uint32_t i = begin; i <= end; ++i) {
-                if (i < end) {
-                    const auto slot = i % kCodecSlots;
-                    const auto ev = static_cast<event_t>(slot);
-                    auto raw = ub_[kSkewUb + slot * kCodecSlotBytes];
-                    if (i - begin >= kCodecSlots) {
-                        WaitFlag<HardEvent::MTE3_MTE2>(ev);
-                    }
-                    ReadExpert(raw.ReinterpretCast<uint16_t>(), expert, rows[i] >> 12U);
-                    Fence<HardEvent::MTE2_V>(ev);
-                    auto* in = reinterpret_cast<__ubuf__ uint8_t*>(raw.GetPhyAddr());
-                    WaveCodec::Encode<true>(in, in + kRowBytes, reinterpret_cast<__ubuf__ uint32_t*>(status) + 8U*i);
-                    SetFlag<HardEvent::V_MTE3>(ev);
-                }
-                if (i == begin) continue;
-                const uint32_t j = i - 1U;
-                const auto slot = j % kCodecSlots;
-                const auto ev = static_cast<event_t>(slot);
-                auto raw = ub_[kSkewUb + slot * kCodecSlotBytes];
-                auto packet = raw[kRowBytes];
-                auto gm = Gm<uint8_t>(src + uint64_t(j)*WaveCodec::wireBytes, true);
-                WaitFlag<HardEvent::V_MTE3>(ev);
-                DataCopy(gm, packet, WaveCodec::wireBytes);
-                if (j + kCodecSlots < end) SetFlag<HardEvent::MTE3_MTE2>(ev);
-            }
-            if constexpr (!Produce)
-            Duplicate(map.ReinterpretCast<uint32_t>()[8U], 0U, 16U);
-            // Status lines, format table and speculative SQ image share V.
-            PipeBarrier<PIPE_V>();
-            if constexpr (Produce) {
-                asc_vf_call<PackFmStatus>(dim3(32), reinterpret_cast<__ubuf__ uint64_t*>(ticket.GetPhyAddr()),
-                                          status, n, epoch_);
-                // Complete the staged writes before publishing the local mask.
-                Fence<HardEvent::V_MTE3>(EVENT_ID6);
-                Fence<HardEvent::MTE3_S>(EVENT_ID6);
-                if constexpr (Relay) {
-                    DataCopy(Gm<uint64_t>(ProducerDone(7U + (core_ - 10U) % 7U, w), true), ticket, 4U);
-                    return;
-                }
-                DataCopy(Gm<uint64_t>(ProducerDone(ProducerOwner(core_), w), true), ticket, 4U);
-                return;
-            }
-            queue.ResolveJoin<Consume>(rows, status, words, expertBase_, dst, ready, n, epoch_, mask);
-            Fence<HardEvent::V_MTE3>(EVENT_ID6);
-            DataCopy(Gm<uint64_t>(target, true), map, kSupplyMap / 8U);
-            // Only the count crosses to S. The map and data copies are
-            // already in flight. Post waits for the SQ copy before ringing.
-            Fence<HardEvent::V_S>(EVENT_ID5);
-            const uint32_t joined = words[16U];
-            queue.PostJoined(n, joined);
-            begin = end;
-        } while (begin < n);
+        Duplicate(map.ReinterpretCast<uint32_t>()[8U], 0U, 16U);
+        PipeBarrier<PIPE_V>();
+        asc_vf_call<MarkJoinedRows<Helper>>(dim3(32), rows, status, words, n, epoch_, mask);
+        Fence<HardEvent::V_MTE3>(EVENT_ID6);
+        const uint64_t remote = NicMapOff(plane, w, core_ < 3U ? core_ : rank_)
+                              + (core_ < 3U ? 4U * kNicMapBytes : 0U);
+        DataCopy(Gm<uint64_t>(PeerUrmaBase(PeerForSender(core_)) + remote, true), map, kSupplyMap / 8U);
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID5);
+        Fence<HardEvent::V_S>(EVENT_ID5);
+        queue.Experts<true>(rows, n, expertBase_, dst, base_ + EpochOff(core_), ready,
+                            words[16] ? src : 0ULL, JoinedOff(plane, w, writer * kWaveTokens));
     }
-    template<bool Relay = false>
-    __aicore__ inline void StageNativeWave(WaveQueue& queue, uint32_t start, uint32_t n,
-                                          uint32_t w, uint32_t stage, bool last = false)
+
+    __aicore__ inline void SubmitMemberOrder(WaveQueue& queue, __ubuf__ const uint32_t* rows,
+                                             const uint16_t* head, const uint16_t* count, uint32_t skip, bool pack)
     {
-        stage = JoinedStageRow(Relay, w);
-        const uint64_t src = base_ + ExpertStageOff(bank_, core_, stage);
-        const uint64_t dst = Relay ? RelayOff(bank_, 0U, 0U) : DirectOff(bank_, 0U, 0U);
-        const uint64_t ready = Relay ? WaveRelayOff(bank_, rank_, w) : WaveDirectOff(bank_, rank_, w);
-        auto* rows = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr()) + start;
-        Supply<Relay>(queue, rows, n, src, dst, ready, w, last);
-    }
-    __aicore__ inline void SubmitMemberOrder(WaveQueue& queue, LocalTensor<uint64_t> marker,
-                                             __ubuf__ const uint32_t* rows, const uint16_t* head,
-                                             const uint16_t* count, bool moved, bool second)
-    {
-        // Omit just the buckets already submitted by the RoCE writers.
-        const uint32_t skip = (uint32_t(moved) << 3) | (uint32_t(second) << kSecondNic);
-        // Signal the last native marker, including an empty terminal bucket.
-        // Empty or skewed NIC buckets stay native on this peer only.
-        const uint32_t lastNative = waves_ - 1U - uint32_t(second && waves_ == kSecondNic + 1U);
-        // RoCE owns the first two 64-row spans. Append in SQ order and
-        // keep staged rows live until the signalled last DIRECT wave.
+        const uint64_t epoch = base_ + EpochOff(core_);
         uint32_t stage = 2U * kWaveTokens;
-        const uint32_t selected = selfIndex_ ? directStage_ : 0U;
         for (uint32_t w = 1U; w < MemberWaves(); ++w) {
             const uint32_t b = 2U * w;
-            auto& memberSq = queue;
-            // Leave the two NIC spans untouched. On skew, a whole bucket
-            // that would overrun this bank stays raw with no current map.
-            if (selfIndex_ && PackRelay(w)
-                && stage + count[b] <= kStageRingRows
-                ) {
-                const uint32_t n = count[b];
-                StageNativeWave<true>(memberSq, head[b], n, w, stage);
+            const uint32_t n = count[b];
+            if (pack && PackRelay(w) && stage + n <= kStageRingRows) {
+                SendJoined<true>(queue, rows + head[b], n, w);
                 stage += n;
-                continue;
+            } else {
+                queue.Experts(rows + head[b], n, expertBase_, RelayOff(bank_, 0U, 0U),
+                              epoch, WaveRelayOff(bank_, rank_, w));
             }
-            SubmitExpertWave<false>(memberSq, marker, rows + head[b], count[b], head[b], w, false);
         }
-        for (uint32_t w = 0U; w < waves_; ++w) {
-            const uint32_t b = 2U * w;
+        const uint32_t selected = pack ? directStage_ : 0U;
+        for (uint32_t w = 0; w < waves_; ++w) {
             if ((skip >> w) & 1U) continue;
-            auto& directSq = queue;
-            const bool signal = w == lastNative;
-            // A skewed bucket can exceed its staging allocation. Use raw GM then.
-            // Its map is absent for this epoch, so no stale mask is consumed.
-            const uint32_t n = count[b + 1U];
-            if (((selected >> w) & 1U) && (stage + n <= kStageRingRows)) {
+            const uint32_t b = 2U * w + 1U;
+            const uint32_t n = count[b];
+            if (((selected >> w) & 1U) && stage + n <= kStageRingRows) {
                 if (((ProducerWaves(core_) >> w) & 1U) && n && n <= kWaveTokens) {
-                    const auto src = ProducerSrc(core_, w);
-                    Supply<false, false, true>(directSq, rows + head[b + 1U], n, src, DirectOff(bank_, 0U, 0U),
-                                               WaveDirectOff(bank_, rank_, w), w, signal);
-                    continue;
+                    SendJoined<false, true>(queue, rows + head[b], n, w);
+                } else {
+                    SendJoined<false>(queue, rows + head[b], n, w);
+                    stage += n;
                 }
-                StageNativeWave(directSq, head[b + 1U], n, w, stage, signal);
-                stage += n;
-                continue;
+            } else {
+                queue.Experts(rows + head[b], n, expertBase_, DirectOff(bank_, 0U, 0U),
+                              epoch, WaveDirectOff(bank_, rank_, w));
             }
-            SubmitExpertWave<true>(directSq, marker, rows + head[b + 1U], count[b + 1U], head[b + 1U], w, signal);
         }
     }
     __aicore__ inline void RunStage0Sender(GM_ADDR expertAddr, GM_ADDR routes, uint32_t rowLimit)
@@ -1438,12 +1289,7 @@ private:
         uint32_t relayTotal, directTotal = 0U;
         if (isLocal && selfIndex_) return;
         const bool localPeer = selfIndex_;
-        WaveQueue queue;
-        uint32_t sqSlot = 0U;
         if (localPeer) {
-            // The epoch read (low UB) and header writes (WQE scratch) do
-            // not alias the slot index. No post before both gates complete.
-            sqSlot = queue.Init<true>(base_, base_ + EpochSrcOff(core_), myPeer, qp, ub_[kWqeScratchUb], 0U);
             WaitFlag<HardEvent::V_S>(EVENT_ID6);
             auto sizes = ub_[kSizesUb].ReinterpretCast<uint32_t>();
             uint32_t totals = 0U;
@@ -1529,51 +1375,20 @@ private:
             }
             return;
         }
-        // URMA Stage-0 sender (core 0..6)
-        expertBase_ = reinterpret_cast<uint64_t>(expertAddr);
-        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
-        if (total <= kStageRingRows) {
-            if (localPeer) queue.Reserve(sqSlot, total + 2U * waves_);
-            else
-                queue.Init(base_, base_ + EpochSrcOff(core_), myPeer, qp, ub_[kWqeScratchUb], total + 2U * waves_);
-            queue.Experts(mp + head[0], count[0], expertBase_, RelayOff(bank_, 0U, 0U),
-                          WaveRelayOff(bank_, rank_, 0U), false);
-            queue.Submit();
-            if (!localPeer)
-                CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
-            const bool moved = OffloadFirst(myPeer, count[2U * FirstNicWave() + 1U]);
-            const bool second = moved && OffloadPrevious(myPeer, count[2U * SecondNicWave() + 1U]);
-            const bool sendSecond = second;
-            SubmitMemberOrder(queue, m, mp, head, count, moved, sendSecond);
-            queue.Complete();
-        } else {
-            // A skewed owner can exceed the SQ reservation for one wave batch.
-            UrmaBatch batch;
-            batch.Init(base_, rank_, core_, qp, ub_[kWqeScratchUb]);
-            if (!localPeer)
-                CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
-            constexpr uint32_t phases = 2U;
-            for (uint32_t phase = 0; phase < phases; ++phase) {
-                for (uint32_t w = 0; w < (phase ? waves_ : MemberWaves()); ++w) {
-                    uint32_t cur = head[2U * w + phase];
-                    const uint32_t end = cur + count[2U * w + phase];
-                    while (cur < end) {
-                        const uint32_t packed = mp[cur++];
-                        const uint32_t tok = (packed >> 3U) & 511U;
-                        const uint32_t k = packed & 7U;
-                        const uint64_t dst = phase ? DirectOff(bank_, tok, k) : RelayOff(bank_, tok, k);
-                        batch.EnqueuePut(myPeer, dst, expertBase_ + uint64_t(packed >> 12U) * kRowBytes, kRowBytes);
-                    }
-                    const uint64_t wOff = (phase == 0U) ? WaveRelayOff(bank_, rank_, w) : WaveDirectOff(bank_, rank_, w);
-                    batch.PublishWave(myPeer, wOff);
-                }
-            }
-            batch.QuietAll();
-        }
+        // R0 can go out before the directory scan for DIRECT rows.
+        WaveQueue queue(base_, myPeer, qp, ub_[kBatchUb]);
+        queue.Experts(mp + head[0], count[0], expertBase_, RelayOff(bank_, 0U, 0U),
+                      base_ + EpochOff(core_), WaveRelayOff(bank_, rank_, 0U));
+        if (!localPeer) CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
+        const bool fits = total <= kStageRingRows;
+        const bool moved = fits && OffloadFirst(myPeer, count[2U * FirstNicWave() + 1U]);
+        const bool second = moved && OffloadPrevious(myPeer, count[2U * SecondNicWave() + 1U]);
+        const uint32_t skip = (uint32_t(moved) << FirstNicWave()) | (uint32_t(second) << SecondNicWave());
+        SubmitMemberOrder(queue, mp, head, count, skip, localPeer && fits);
+        queue.Quiet();
     }
     uint64_t rawWeights_;
-    // Core 7 owns the paired return SQ. Its output staging UB is idle until
-    // the first subtotal. Keep both banks independent of D7 and of SQ4.
+    // Core 7 sends the route exchange before it takes over subtotal returns.
     static constexpr uint32_t kRouteTokens = kMaxTokens;
     static constexpr uint32_t kRouteIds = kRouteTokens * 16U;
     static constexpr uint32_t kRouteHead = kRouteIds;
@@ -1630,38 +1445,35 @@ private:
                                      reinterpret_cast<__ubuf__ uint32_t*>(local.GetPhyAddr()), rank_, ownCount, peerCount);
         Fence<HardEvent::V_S>(EVENT_ID6);
     }
-    __aicore__ inline void RunStage1Sender(GM_ADDR planAddr)
+    __aicore__ inline void RunStage1Sender(GM_ADDR topkIds)
     {
-        const uint32_t partner = rank_ ^ 8U;
-        PublishRoutes(planAddr, ub_[kMarkerUb].ReinterpretCast<uint64_t>());
-        constexpr uint32_t qp = 4U;
-        WaveQueue primary;
-        primary.Init(base_, base_ + EpochSrcOff(core_), partner, qp, ub_[kReturnWqeUb], peerBs_ + waves_);
-        WaitRoutes(ub_[kMarkerUb].ReinterpretCast<uint64_t>());
-        auto plansGm = Gm<int32_t>(base_ + RouteOff(), true);
-        auto planBuf = ub_[kStage1PlanUb].ReinterpretCast<uint32_t>();
-        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
+        auto marker = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
+        PublishRoutes(topkIds, marker);
+        WaveQueue queue(base_, rank_ ^ 8U, 4U, ub_[kReturnBatchUb]);
+        WaitRoutes(marker);
+        auto idsGm = Gm<int32_t>(base_ + RouteOff(), true);
+        auto ids = ub_[kStage1IdsUb].ReinterpretCast<int32_t>();
+        auto* mask = reinterpret_cast<__ubuf__ uint64_t*>(ub_[kStatusUb].GetPhyAddr());
         for (uint32_t w = 0; w < MemberWaves(); ++w) {
-            const bool last = w + 1U == MemberWaves();
             const uint32_t t0 = w * kWaveTokens;
             const uint32_t n = WaveRows(peerBs_, w);
+            uint64_t active = 0;
             if (n) {
-                Fence<HardEvent::S_MTE2>(EVENT_ID6);
-                DataCopy(planBuf.ReinterpretCast<int32_t>(), plansGm[t0 * 16U], n * 16U);
+                DataCopy(ids, idsGm[t0 * 16U], n * 16U);
+                Fence<HardEvent::MTE2_V>(EVENT_ID5);
+                asc_vf_call<ActiveSubtotals>(dim3(32), reinterpret_cast<__ubuf__ const uint32_t*>(ids.GetPhyAddr()),
+                                             mask, (rank_ >> 3U) * (EP16_EXPERTS / 2U), n);
+                Fence<HardEvent::V_S>(EVENT_ID5);
+                active = *mask;
             }
-            const uint32_t active = primary.Returns(planBuf, n, base_ + StageOff(bank_, t0), RetOff(bank_, t0),
-                                                  WaveStage1Off(bank_, w), last,
-                                                  base_ + PartialWaveReadyOff(bank_, w), kShortDelta);
-            const uint64_t readyAddr = base_ + PartialWaveReadyOff(bank_, w);
+            const uint64_t ready = base_ + PartialWaveReadyOff(bank_, w);
             do {
-                ReadGm(m, readyAddr, kLine, true);
-            } while (m.GetValue(0U) < epoch_);
-            const uint64_t raw = m.GetValue(1U);
-            if (raw)
-                primary.RepairReturns(raw, active, base_ + StageOff(bank_, t0), RetOff(bank_, t0), kShortDelta);
-            primary.SubmitReturns();
+                ReadGm(marker, ready, kLine, true);
+            } while (marker.GetValue(0U) < epoch_);
+            queue.Returns(active, marker.GetValue(1U), base_ + StageOff(bank_, t0), RetOff(bank_, t0),
+                          kShortDelta, ready, WaveStage1Off(bank_, w));
         }
-        primary.Complete();
+        queue.Quiet();
     }
     // The ordered URMA marker already contains epoch and raw-row bits. Give
     // each received wave its own line, separate from the outbound wave masks.
@@ -1717,15 +1529,15 @@ private:
     {
         constexpr uint32_t words = kLine / sizeof(uint64_t);
         constexpr uint32_t direct = (17U + kReducers) * words;
-        static_assert(kStatusUb + (29U+kReducers)*kLine <= kWqeScratchUb);
+        static_assert(kStatusUb + (29U+kReducers)*kLine <= kBatchUb);
         constexpr uint32_t partial = 17U * words;
-        static_assert(kStatusUb + (17U + kReducers) * kLine <= kWqeScratchUb);
+        static_assert(kStatusUb + (17U + kReducers) * kLine <= kBatchUb);
         auto st = ub_[kStatusUb].ReinterpretCast<uint64_t>();
         const uint32_t halfBase = rank_ & ~7U;
         uint32_t relayW = 0U, directW = 0U;
         FinalCursor directCursor;
         // The uncompressed prefix has no per-row map. Reuse one immutable epoch image.
-        auto epochs = ub_[kWqeScratchUb].ReinterpretCast<uint64_t>();
+        auto epochs = ub_[kBatchUb].ReinterpretCast<uint64_t>();
         asc_vf_call<ReplicateSubtotal>(dim3(32), reinterpret_cast<__ubuf__ uint64_t*>(epochs.GetPhyAddr()),
                                        epoch_, 0ULL);
         Fence<HardEvent::V_MTE3>(EVENT_ID6);
