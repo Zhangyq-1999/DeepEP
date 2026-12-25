@@ -306,14 +306,19 @@ __simt_vf__ __launch_bounds__(32) inline void MarkJoinedRows(__ubuf__ const uint
                                                              uint32_t n, uint64_t epoch, uint64_t good)
 {
     const uint32_t lane = threadIdx.x;
-    bool fits;
+    // An empty half is a real wave boundary, not a joined payload.  Treating
+    // n == 0 as a successful join leaves the joined marker set even though no
+    // row bit is published.  At BS416 this is the high half of wave 6 and the
+    // stale success marker makes the low-half writer take the speculative
+    // path while its peer takes the fallback path.
+    bool fits = n != 0U;
     if constexpr (Helper) {
-        fits = __popc(uint32_t(good)) + __popc(uint32_t(good >> 32U)) == n;
+        fits = fits && (__popc(uint32_t(good)) + __popc(uint32_t(good >> 32U)) == n);
     } else {
         const auto lo = asc_ballot(lane < n && lengths[16U * lane] > WaveCodec::wireBytes - WaveCodec::body);
         const auto hi =
             asc_ballot(lane + 32U < n && lengths[16U * (lane + 32U)] > WaveCodec::wireBytes - WaveCodec::body);
-        fits = !(lo | hi);
+        fits = fits && !(lo | hi);
     }
     auto* meta = reinterpret_cast<__ubuf__ uint64_t*>(bits - 8U);
     if (lane < 4U) meta[lane] = lane == 0U ? epoch : uint64_t(lane == 1U && fits);
