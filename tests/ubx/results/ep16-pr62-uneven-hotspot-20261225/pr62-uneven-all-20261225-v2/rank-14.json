@@ -1,0 +1,113 @@
+{
+  "rank": 14,
+  "results": [
+    {
+      "hidden": 3840,
+      "experts": 384,
+      "case": "equal512",
+      "rank": 14,
+      "bs": 512,
+      "rows": 4096,
+      "correctness": "PASS"
+    },
+    {
+      "hidden": 3840,
+      "experts": 384,
+      "case": "staircase",
+      "rank": 14,
+      "bs": 96,
+      "rows": 2192,
+      "correctness": "PASS"
+    },
+    {
+      "hidden": 3840,
+      "experts": 384,
+      "case": "wide",
+      "rank": 14,
+      "bs": 448,
+      "rows": 1782,
+      "correctness": "PASS"
+    },
+    {
+      "hidden": 3840,
+      "experts": 384,
+      "case": "with_zero",
+      "rank": 14,
+      "bs": 448,
+      "rows": 1944,
+      "correctness": "PASS"
+    },
+    {
+      "hidden": 3840,
+      "experts": 384,
+      "case": "mid384",
+      "rank": 14,
+      "bs": 4,
+      "rows": 1235,
+      "correctness": "PASS"
+    },
+    {
+      "hidden": 3840,
+      "experts": 384,
+      "case": "tiny8",
+      "rank": 14,
+      "bs": 2,
+      "rows": 31,
+      "correctness": "PASS"
+    },
+    {
+      "hidden": 4096,
+      "experts": 640,
+      "case": "equal512",
+      "rank": 14,
+      "bs": 512,
+      "rows": 4096,
+      "correctness": "PASS"
+    },
+    {
+      "hidden": 4096,
+      "experts": 640,
+      "case": "staircase",
+      "rank": 14,
+      "bs": 96,
+      "rows": 2192,
+      "correctness": "PASS"
+    },
+    {
+      "hidden": 4096,
+      "experts": 640,
+      "case": "wide",
+      "rank": 14,
+      "bs": 448,
+      "rows": 1782,
+      "correctness": "PASS"
+    },
+    {
+      "hidden": 4096,
+      "experts": 640,
+      "case": "with_zero",
+      "rank": 14,
+      "bs": 448,
+      "rows": 1944,
+      "correctness": "PASS"
+    },
+    {
+      "hidden": 4096,
+      "experts": 640,
+      "case": "mid384",
+      "rank": 14,
+      "bs": 4,
+      "rows": 1235,
+      "correctness": "PASS"
+    },
+    {
+      "hidden": 4096,
+      "experts": 640,
+      "case": "tiny8",
+      "rank": 14,
+      "bs": 2,
+      "rows": 31,
+      "correctness": "PASS"
+    }
+  ]
+}

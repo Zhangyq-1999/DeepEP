@@ -1,0 +1,62 @@
+{
+  "l2": {
+    "mode": "l2_fill_flush",
+    "steps": [
+      "aic_512B_read",
+      "d2d_copy",
+      "cmo_prefetch"
+    ],
+    "l2_cache_bytes": 134217728,
+    "buffer_bytes": 134227968,
+    "buffer_num": 3,
+    "aic_count": 28,
+    "read_granularity_bytes": 512,
+    "cmo_type": "ACL_RT_CMO_TYPE_PREFETCH",
+    "library_sha256": "3f328b3fa0bd18c104be08ec4ecde204f582d87c2e9a039e23fd7543cab7e250"
+  },
+  "icache": {
+    "mode": "nop_64k_icache_flush",
+    "library_sha256": "3f328b3fa0bd18c104be08ec4ecde204f582d87c2e9a039e23fd7543cab7e250",
+    "nop_instructions": 16384,
+    "nop_bytes": 65536,
+    "task_type": "MIX_AIC_1_2",
+    "block_dim": 28,
+    "l2_cache_bytes": 134217728
+  },
+  "activation_bytes": {
+    "dispatch": 4194304,
+    "combine": 33554432
+  },
+  "activation": {
+    "dispatch": "input_x",
+    "combine": "expert_output"
+  },
+  "source_weights": "native-dispatch",
+  "native_sha256": "f5d790fee634d9f8966ed47cc3d64e12334bcf37bc4eab938850337817256b59",
+  "correctness": "PASS",
+  "dispatch_correctness": "PASS",
+  "combine_correctness": "PASS",
+  "bs": 512,
+  "hidden": 4096,
+  "experts": 384,
+  "received_rows": 4096,
+  "capacity": 512,
+  "route": "ref-balanced",
+  "seed": 20261014,
+  "hot_multiplier_x2": 2,
+  "route_sha256": "2a88491d3eccd82c07e1ec88c2e47633d483986369ebb42e6db5b6e507cabbae",
+  "operations": {
+    "dispatch": {
+      "clock": {
+        "late_cores": 0,
+        "overlaps": []
+      }
+    },
+    "combine": {
+      "clock": {
+        "late_cores": 0,
+        "overlaps": []
+      }
+    }
+  }
+}
