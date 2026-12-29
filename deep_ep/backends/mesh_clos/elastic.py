@@ -423,7 +423,7 @@ class ElasticBuffer:
         b, h = hidden.shape
         if (
             type(capacity) is not int
-            or not b <= capacity <= (512 if runtime.ll_backend == "rdma" and runtime.world_size == 16 else 256)
+            or not b <= capacity <= (512 if runtime.ll_backend == "rdma" and runtime.world_size in (16, 32) else 256)
             or runtime.world_size not in (16, 32, 64, 128, 256)
             or topk_weights is None
         ):
@@ -438,8 +438,10 @@ class ElasticBuffer:
         if (self.hidden and h != self.hidden) or (self.num_topk and k != self.num_topk):
             return None
         if smooth is not None:
-            # EP16 Group4 quantizes once per token with a replicated [1,H] table.
-            if hidden.dtype != torch.bfloat16 or scales is not None or runtime.world_size != 16:
+            # Generic EP16/EP32 low-latency Dispatch quantizes once per token
+            # with a replicated [1,H] table.  The EP16 path has its dedicated
+            # Group4 implementation, while EP32 uses the generic wire layout.
+            if hidden.dtype != torch.bfloat16 or scales is not None:
                 return None
             if (
                 not isinstance(smooth, torch.Tensor)
@@ -805,11 +807,13 @@ class ElasticBuffer:
         and an existing EP group LL returns exact R rows; otherwise it returns
         P*M*min(K,E/P) capacity rows. EP16 LL retains the first resolved M
         when the constructor has no token bound; later BS changes reuse it.
-        `smooth` enables low-latency smooth INT8 dispatch for BF16 input: the
+        `smooth` enables low-latency smooth INT8 dispatch for BF16 input on
+        EP16 and EP32: the
         expanded output becomes int8 with one FP32 dequant scale per row. A
         `[1, H]` FP32 table is shared by every expert (one quantized payload per
         token). EP16 Group4 requires every rank to supply the
-        same smooth values.
+        same smooth values. EP16 uses Group4 and EP32 uses the generic
+        server-deduplicated layout.
         """
         require_native("ElasticBuffer.dispatch")
         import torch

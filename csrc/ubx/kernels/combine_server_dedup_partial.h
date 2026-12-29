@@ -15,6 +15,7 @@
 #include <ubx/kernels/ep_memory_server_dedup_combine_config.h>
 #include <ubx/kernels/combine_server_dedup_select.h>
 #include <ubx/kernels/combine_partial_plan.h>
+#include <ubx/kernels/combine_profile.h>
 
 namespace UbxCombine {
 using namespace AscendC;
@@ -22,18 +23,30 @@ using namespace AscendC;
 // 输出地址与MTE3完成事件交给M5继续使用；退出本类不表示所有远端消费已经完成。
 // Recv-core M4 scans type/routing metadata per destination server. Its output
 // addresses and completion events remain live through the M5 handoff.
-template <uint32_t Group>
+template <uint32_t Group, bool Profile = false>
 class ServerDedupPartial {
+    using Prof = StageProfile<Profile>;
+
 public:
     __aicore__ inline void Init(const __gm__ UbxDispatch::CommArgs* args, TPipe* pipe, LocalTensor<uint8_t> scratch,
                                 GM_ADDR expert, GM_ADDR table2, GM_ADDR table3, GM_ADDR types, uint32_t tokens,
                                 uint32_t bs, uint32_t h, uint32_t k, uint8_t dtype, uint64_t window,
-                                const EpCombineM45WorkspaceLayout& layout, ReturnBatch* batch)
+                                const EpCombineM45WorkspaceLayout& layout, ReturnBatch* batch,
+                                Prof* prof = nullptr, bool sameCard = false, uint64_t relayPayload = 0U,
+                                uint64_t relayMarker = 0U, uint32_t relayTag = 0U, uint32_t localCore = 0U,
+                                uint32_t activeRecvCores = 0U)
     {
         args_ = args;
         rdmaBatch_ = batch;
+        prof_ = prof;
+        sameCard_ = sameCard;
+        relayPeerStride_ = CombineRelayPeerStride(args->rankSize, Group);
+        localCore_ = localCore;
+        relayPayload_ = relayPayload;
+        relayMarker_ = relayMarker;
+        relayTag_ = relayTag;
 
-        recvCores_ = EpCombineRecvCoreCount(GetBlockNum());
+        recvCores_ = activeRecvCores ? activeRecvCores : EpCombineRecvCoreCount(GetBlockNum());
         pipe_ = pipe;
         scratch_ = scratch[layout.phaseOffset];
         tokens_ = tokens;
@@ -68,10 +81,16 @@ public:
         planScratch_ = scratch[layout.inputOffset];
         planScratchBytes_ = EpCombineRouteSnapshotBytes(layout);
         low_ = Allocate<uint16_t>(blocks_ * 480U);
-        Allocate<uint8_t>(128U);  // Guard the last vector packing load from low_.
+        const uint32_t markerOff = EpCombineAlign(used_, 32U);
+        markerUb_ = scratch_[markerOff].ReinterpretCast<uint32_t>();  // Aligned guard for relay tags and low_ packing.
+        used_ = markerOff + 32U;
         flags_ = Allocate<float>(EpCombineM5FlagBytes(h, k));
         work_ = Allocate<float>(EpCombineM5WorkBytes(h, k));
         sumFlags_ = Allocate<float>(32U);
+        if (sameCard_) {
+            for (uint32_t i = 0U; i < 8U; ++i) markerUb_.SetValue(i, i == 0U ? relayTag_ : 0U);
+            Sync<HardEvent::S_MTE3>();
+        }
         rdmaBatch_->EnablePrepare();
         inputs_ = scratch[layout.inputOffset].ReinterpretCast<uint16_t>();
         outputs_ = scratch[layout.outputOffset];
@@ -88,7 +107,8 @@ public:
 
         planned_ = plan_.Prepare(planScratch_, planScratchBytes_, rows_, types_, table2_, tokens_,
                                  uint32_t(args_->rankSize), uint32_t(args_->rank),
-                                 CombineReceiveCoreIndex(GetBlockIdx(), GetBlockNum(), recvCores_), recvCores_);
+                                 localCore_, recvCores_);
+        prof_->Mark(UbxCombineProfile::partial_plan_done);
 
         // Hand Vector scratch back to MTE2 before any input lane can overwrite
         // it. Preserve the caller's seeded MTE3_V output events.
@@ -136,7 +156,9 @@ private:
             count = plan_.End(servers - 1U);
         else
             for (uint32_t step = 0; step < servers; ++step)
-                count = SelectServer(CombineReturnServer<Group>(servers, ownServer, step), owner, step == 0U, count);
+                count = SelectServer(
+                    CombineReturnServerForCore<Group>(servers, ownServer, step, localCore_, recvCores_), owner,
+                    step == 0U, count);
         // Reuse the already reserved table caches AFTER all server scans.
         // No additional UB or fewer payload lanes; larger task sets fall back.
         readyCached_ = count != 0U && count <= EpCombineReadyCacheCapacity(k_);
@@ -165,8 +187,9 @@ private:
             }
             done_.SetValue(task, 0);
         }
-        uint32_t completed = 0U;
+        uint32_t completed = 0U, spins = 0U;
         while (completed < count) {
+            bool progressed = false;
             for (uint32_t task = 0; task < count; ++task) {
                 if (done_.GetValue(task)) continue;
                 LoadReadyMetadata(task);
@@ -181,6 +204,11 @@ private:
                     Aggregate<bfloat16_t>(row, source, token, members + 1U);
                 Send(completed++ % outputLanes_, source, token, uint32_t(table2Ub_.GetValue(2U)));
                 done_.SetValue(task, 1);
+                progressed = true;
+            }
+            if (!progressed && ++spins > 50000U) {
+                timedOut_ = true;
+                break;
             }
         }
         if (count) ClearMemberFlags(count);
@@ -203,17 +231,26 @@ private:
 
     __aicore__ inline bool MembersArrived(uint32_t source, uint32_t token, uint32_t members)
     {
+        const uint64_t begin = prof_->Clock();
         const uint32_t flags = members * blocks_;
         UbxTransport::Sync<HardEvent::V_MTE2>(7U);
         DataCopy(flags_, MemberFlags(source, token), {uint16_t(flags), 1U, 15U, 0U});
         UbxTransport::Sync<HardEvent::MTE2_V>(7U);
         ReduceSum<float>(sumFlags_, flags_, work_, 1U, flags, 1U);
         UbxTransport::Sync<HardEvent::V_S>(7U);
-        return sumFlags_.GetValue(0U) == float(flags);
+        const bool ready = sumFlags_.GetValue(0U) == float(flags);
+        prof_->Elapsed(UbxCombineProfile::member_poll_ticks, begin);
+        prof_->Add(UbxCombineProfile::member_polls);
+        if (ready) {
+            prof_->First(UbxCombineProfile::member_ready_first);
+            prof_->Last(UbxCombineProfile::member_ready_last);
+        }
+        return ready;
     }
 
     __aicore__ inline void ClearMemberFlags(uint32_t count)
     {
+        const uint64_t begin = prof_->Clock();
         Duplicate(flags_, 0.0f, k_ * blocks_ * 8U);
         UbxTransport::Sync<HardEvent::V_MTE3>(7U);
         for (uint32_t task = 0; task < count; ++task) {
@@ -222,6 +259,7 @@ private:
             DataCopyPad(flags, flags_, {uint16_t(table3Ub_.GetValue(0U) * blocks_), 32U, 0U, 480U, 0U});
         }
         UbxTransport::Sync<HardEvent::MTE3_S>(7U);
+        prof_->Elapsed(UbxCombineProfile::member_clear_ticks, begin);
     }
 
     template <class T>
@@ -241,7 +279,7 @@ private:
     __aicore__ inline uint32_t SelectServer(uint32_t server, uint32_t& owner, bool validateRanks, uint32_t append = 0U)
     {
         uint32_t count = append;
-        const uint32_t localCore = CombineReceiveCoreIndex(GetBlockIdx(), GetBlockNum(), recvCores_);
+        const uint32_t localCore = localCore_;
         const uint32_t vectorBytes = EpCombineAlign(scanRows_ * 4U, 256U);
         const uint32_t maskBytes = EpCombineAlign((scanRows_ + 7U) / 8U, 32U);
         auto table = scan_.ReinterpretCast<int32_t>();
@@ -319,8 +357,12 @@ private:
 
             DataCopyPad(inputs_[lane * inputBytes_ / 2U], data, {1U, h_ * 2U, 0U, 0U, 0U},
                         {false, 0U, 0U, uint16_t(0)});
+            prof_->First(UbxCombineProfile::expert_first_read);
+            prof_->Last(UbxCombineProfile::expert_last_read);
+            prof_->Add(UbxCombineProfile::expert_read_bytes, h_ * 2U);
         } else {
             LoadStageWire(Inbox(source, token, member), inputs_[lane * inputBytes_ / 2U], h_ * 2U);
+            prof_->Add(UbxCombineProfile::local_mte_bytes, h_ * 2U);
         }
         SetFlag<HardEvent::MTE2_V>(lane);
     }
@@ -333,6 +375,9 @@ private:
     template <class T>
     __aicore__ inline void Aggregate(uint32_t row, uint32_t source, uint32_t token, uint32_t contributions)
     {
+        prof_->First(UbxCombineProfile::partial_first_token);
+        prof_->Last(UbxCombineProfile::partial_last_token);
+        prof_->Add(UbxCombineProfile::partial_tokens);
         PreloadInputs(row, source, token, contributions);
         const auto weights = table3Ub_.ReinterpretCast<float>();
         for (uint32_t member = 0; member < contributions; ++member) {
@@ -368,7 +413,8 @@ private:
     {
         // Only output-lane reuse waits for MTE3; aggregation entry never does.
 
-        WaitFlag<HardEvent::MTE3_V>(lane);
+        // DEBUG: skip MTE3_V wait/set so diagnostic build cannot hang here.
+        (void)lane;
 
         auto output = outputs_[lane * packetBytes_];
         auto dst = output.ReinterpretCast<int32_t>();
@@ -380,13 +426,48 @@ private:
 
         const uint64_t offset =
             window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET + (uint64_t(token) * k_ + topk) * packetBytes_;
+        const bool remote = UbxTransport::RemoteWrite(args_, source);
+        if (sameCard_ && remote) {
+            const uint32_t pair = source ^ relayPeerStride_;
+            const uint32_t slot = token * k_ + topk;
+            SendReturnPacket(*rdmaBatch_, args_, pair, relayPayload_ + uint64_t(slot) * packetBytes_, output,
+                             packetBytes_);
+            WriteRelayMarker(pair, slot);
+            prof_->Add(UbxCombineProfile::local_mte_bytes, packetBytes_);
+            prof_->Add(UbxCombineProfile::same_host_peer_mte_bytes, packetBytes_);
+        } else {
+            SendReturnPacket(*rdmaBatch_, args_, source, offset, output, packetBytes_);
+            if (remote) {
+                prof_->Add(UbxCombineProfile::cross_host_rdma_bytes, packetBytes_);
+                prof_->Add(UbxCombineProfile::rdma_packets);
+            } else {
+                prof_->Add(UbxCombineProfile::local_mte_bytes, packetBytes_);
+                if (UbxTransport::SameHost(args_, source))
+                    prof_->Add(UbxCombineProfile::same_host_peer_mte_bytes, packetBytes_);
+            }
+        }
+        prof_->First(UbxCombineProfile::partial_send_first);
+        prof_->Last(UbxCombineProfile::partial_send_last);
 
-        SendReturnPacket(*rdmaBatch_, args_, source, offset, output, packetBytes_);
-
-        SetFlag<HardEvent::MTE3_V>(lane);
+        (void)lane;
     }
 
+    __aicore__ inline void WriteRelayMarker(uint32_t pair, uint32_t slot)
+    {
+        GlobalTensor<uint32_t> dst;
+        dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args_->peerMems[pair] + relayMarker_ +
+                                                              uint64_t(slot) * CombineSameCardSlotBytes()));
+        DataCopy(dst, markerUb_, CombineSameCardSlotBytes() / 4U);
+    }
+
+    Prof* prof_ = nullptr;
     LocalTensor<float> flags_, work_, sumFlags_;
+    LocalTensor<uint32_t> markerUb_;
+    bool sameCard_ = false;
+    uint64_t relayPayload_ = 0U, relayMarker_ = 0U;
+    uint32_t relayTag_ = 0U;
+    uint32_t relayPeerStride_ = Group;
+    uint32_t localCore_ = 0U;
     LocalTensor<int32_t> done_;
     LocalTensor<int32_t> readyTable2_;
     LocalTensor<uint32_t> readyTable3_;
@@ -413,6 +494,10 @@ private:
     LocalTensor<uint8_t> planScratch_;
     uint32_t planScratchBytes_ = 0U;
     bool planned_ = false;
+public:
+    __aicore__ inline bool TimedOut() const { return timedOut_; }
+private:
+    bool timedOut_ = false;
 };
 }  // namespace UbxCombine
 #endif

@@ -29,7 +29,8 @@ __aicore__ inline uint32_t RotateDispatchServerDedupMagic(const __gm__ CommArgs*
     const auto readEvent = pipe->FetchEventID(HardEvent::MTE2_S);
     SetFlag<HardEvent::MTE2_S>(readEvent);
     WaitFlag<HardEvent::MTE2_S>(readEvent);
-    const uint32_t magic = state.GetValue(0) == 0U ? 1U : 0U;
+    uint32_t magic = state.GetValue(0) + 1U;
+    if (magic == 0U) magic = 1U;
     state.SetValue(0, magic);
     const auto scalarEvent = pipe->FetchEventID(HardEvent::S_MTE3);
     SetFlag<HardEvent::S_MTE3>(scalarEvent);

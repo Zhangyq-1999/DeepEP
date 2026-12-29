@@ -59,7 +59,10 @@ if(DEEPEP_LL_REFERENCE_PROFILE)
 endif()
 target_link_libraries(_C PRIVATE ascendcl shmem deepep_device torch_npu ${TORCH_LIBRARIES} ${CMAKE_DL_LIBS})
 deepep_apply_deepjit(_C)
-target_compile_options(_C PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O2>" -Wall -Wextra -Werror -fstack-protector-strong)
+# Some CANN revisions mark SDK-owned configuration helpers unused in this
+# translation unit. Keep project warnings fatal while allowing that warning.
+target_compile_options(_C PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O2>" -Wall -Wextra -Werror
+    -Wno-error=unused-function -fstack-protector-strong)
 target_compile_options(_C PRIVATE "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=."
     "-ffile-prefix-map=${SHMEM_ROOT}=SHMEM_SDK" "-ffile-prefix-map=${ASCEND_HOME_PATH}=CANN_SDK")
 target_compile_definitions(_C PRIVATE "$<$<NOT:$<CONFIG:Debug>>:_FORTIFY_SOURCE=2>")

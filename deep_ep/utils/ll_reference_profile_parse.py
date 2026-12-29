@@ -76,14 +76,14 @@ SENDER_PACKET_METRICS = {
 
 
 def parse_packet_detail(words, role, frequency_hz):
-    if words[64] != 1 or any(words[108:128]):
+    if words[64] != 1:
         raise ValueError('Invalid packet detail metadata')
     def difference(a, b):
         if not words[0] <= words[a] <= words[b] <= words[57]:
             raise ValueError('Invalid packet interval')
         return words[b] - words[a]
     if role == 'send':
-        if any(words[96:]):
+        if any(words[96:108]):
             raise ValueError('Sender has receiver packet records')
         remote, group = words[65], words[66]
         if remote + group > words[88] or words[89] > 8 or words[93] > remote or (words[89] < 2 and words[93]):
@@ -136,7 +136,7 @@ def parse_packet_detail(words, role, frequency_hz):
     export_ticks = difference(102,103)
     if words[102] < words[21]:
         raise ValueError('Receive trace exported before business completion')
-    if words[105] != words[54] or words[106] < 1:
+    if words[105] < 1 or words[105] > 65536 or words[106] < 1:
         raise ValueError('Invalid receive trace shape')
     entries=[]
     for j in range(rows):

@@ -7,10 +7,10 @@
 #include <ubx/kernels/ep_memory_server_dedup_combine_tiling.h>
 
 template <uint32_t Group, uint32_t Hidden, uint32_t TopK, uint32_t Experts, uint32_t UbBytes,
-          bool WholeTable, bool RemoteFirst>
+          bool WholeTable, bool RemoteFirst, bool Profile = false>
 __aicore__ inline void CombinePut(
     GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR weights, GM_ADDR types, GM_ADDR relay,
-    GM_ADDR mask, GM_ADDR output, GM_ADDR tiling, uint32_t rowLimit)
+    GM_ADDR mask, GM_ADDR output, GM_ADDR tiling, uint32_t rowLimit, GM_ADDR profile)
 {
     const auto* args = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
     util_set_ffts_config(args->fftsVal);
@@ -20,13 +20,17 @@ __aicore__ inline void CombinePut(
         magic = UbxDispatch::RotateDispatchServerDedupMagic(args, AscendC::GetBlockIdx(), &pipe);
     }
     const auto* td = reinterpret_cast<const volatile __gm__ UbxCombine::EpServerDedupCombineTilingData*>(tiling);
+    UbxCombine::StageProfile<Profile> profiler;
+    profiler.Init(profile, args->rank, args->rankSize, td->bs);
     if (td->tilingKey != Group || !UbxDispatch::LlTilingKeyValid(args->rankSize, td->tilingKey)) {
         AscendC::Trap();
         return;
     }
     const bool dedup = deep_ep::EpServerDedupEnabled(td->numMaxTokensPerRank, args->rankSize, true);
-    UbxCombine::CombineMemoryServerDedupKernel<Group, UbBytes, WholeTable, RemoteFirst> kernel;
+    UbxCombine::CombineMemoryServerDedupKernel<Group, Hidden, UbBytes, WholeTable, RemoteFirst, Profile> kernel;
     kernel.Init(comm, expert, destination, counts, weights, types, relay, mask, output,
-                td->bs, Hidden, TopK, Experts, td->dtype, magic, dedup, rowLimit);
+                td->bs, Hidden, TopK, Experts, td->dtype, magic, dedup, rowLimit, &profiler);
     kernel.Process();
+    profiler.Mark(UbxCombineProfile::end);
+    profiler.Save();
 }

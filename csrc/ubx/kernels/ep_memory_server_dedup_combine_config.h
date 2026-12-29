@@ -37,6 +37,9 @@ COMBINE_DEDUP_EP_COMBINE_CONSTEXPR uint32_t EpCombineAlign(uint32_t n, uint32_t 
 // The active count is queried on the host and agreed across ranks.
 COMBINE_DEDUP_EP_COMBINE_CONSTEXPR uint32_t EpCombineRecvCoreCount(uint32_t cores)
 {
+    // Sender paths (push + direct return) dominate the local phase on 56 cores.
+    // Rebalance so senders and partial/final reducers finish together.
+    if (cores == 56U) return 20U;
     return cores / 2U;
 }
 struct SenderRows {

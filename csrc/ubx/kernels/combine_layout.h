@@ -6,6 +6,7 @@
 #include "ep_memory_server_dedup_combine_config.h"
 #include "ep_memory_server_dedup_buffer_layout.h"
 #include "ep_memory_server_dedup_count_layout.h"
+#include "combine_return_schedule.h"
 namespace UbxCombine {
 inline bool BuildLayout(int64_t p, int64_t b, int64_t h, int64_t k, int64_t e, deepep::ubx::PutLaunchPlan& out,
                         uint32_t coreNum, uint32_t ubBytes, int64_t expertRows)
@@ -25,7 +26,10 @@ inline bool BuildLayout(int64_t p, int64_t b, int64_t h, int64_t k, int64_t e, d
     const auto peak = PlanPutRows(rowLimit, b, h, k, EpCombineRecvCoreCount(coreNum), ubBytes);
     if (!peak.lanes) return false;
     const uint64_t packet = (h * 2 + 479) / 480 * 512;
-    const uint64_t bytes = COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET + b * k * packet + slots * packet;
+    uint64_t bytes = COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET + b * k * packet + slots * packet;
+    const uint32_t group = UbxDispatch::LlGroupForWorld(uint32_t(p));
+    if (CombineSameCardRelay(uint32_t(p), group))
+        bytes += CombineSameCardRelayBytes(uint64_t(b), uint64_t(k), packet, group, coreNum);
     if (bytes > UbxDispatch::kEpServerDedupWindowUsableBytes ||
         UbxDispatch::DispatchServerDedupCountLayout(e, coreNum).stateBytes >
             COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET)

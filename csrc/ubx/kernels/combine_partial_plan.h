@@ -70,7 +70,7 @@ public:
         uint32_t filterRows = tokens;
         uint32_t owner = 0U, count = 0U;
         for (uint32_t step = 0; step < groups; ++step) {
-            const uint32_t server = CombineReturnServer<Group>(groups, rank / Group, step);
+            const uint32_t server = CombineReturnServerForCore<Group>(groups, rank / Group, step, localCore, recvCores);
             ServerDedupRankMask(mask, upper, ranks, int32_t(server * Group), int32_t((server + 1U) * Group),
                                 filterRows);
             And(mask.ReinterpretCast<uint16_t>(), mask.ReinterpretCast<uint16_t>(),

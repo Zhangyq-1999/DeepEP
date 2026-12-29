@@ -21,6 +21,7 @@
 #include "runtime/ll_core_config.hpp"
 #include "ubx/v2.hpp"
 #include "ubx/launch.hpp"
+#include "ubx/kernels/combine_profile_layout.h"
 #include "host/mem/shmem_host_heap.h"
 #include "host/data_plane/shmem_host_rma.h"
 #include "host/data_plane/shmem_host_p2p_sync.h"
@@ -225,6 +226,17 @@ void bind_low_latency(py::module_& module)
         std::vector<std::string> names;
         for (const auto* name : profile::kNames) names.emplace_back(name);
         result["words"] = names;
+        return result;
+    });
+    module.def("ubx_combine_profile_layout", []() {
+        py::dict result;
+        result["schema"] = UbxCombineProfile::kSchema;
+        result["magic"] = UbxCombineProfile::kMagic;
+        result["words"] = UbxCombineProfile::kWords;
+        result["clock_hz"] = UbxCombineProfile::kClockHz;
+        std::vector<std::string> names;
+        for (const auto* name : UbxCombineProfile::kNames) names.emplace_back(name);
+        result["fields"] = names;
         return result;
     });
     module.def("low_latency_core_config", []() {
@@ -566,7 +578,6 @@ void bind_low_latency(py::module_& module)
         void* input_scales =
             smooth_int8 ? smooth_ptr : (fp8 ? get("scales", {b, (h + 127) / 128}, scale_dtype) : nullptr);
         void* profile_out = reference_profile(tensors, cores);
-        if (smooth_int8 && !ep16) throw std::invalid_argument("Shared Smooth INT8 requires EP16 Group4");
         if (ep16) {
             if (profile_out != nullptr)
                 throw std::invalid_argument("EP16 Dispatch does not support reference-profile capture");
@@ -648,15 +659,25 @@ void bind_low_latency(py::module_& module)
             args.sourceMask = get("source_mask", {capacity}, "int32");
             args.tilingData = get("tiling", {sizeof(CombineDedup::EpServerDedupCombineTilingData)}, "uint8");
         }
+        uint8_t* ubx_profile = nullptr;
+        if (tensors.contains("ubx_profile") && !tensors["ubx_profile"].is_none()) {
+            auto value = py::reinterpret_borrow<py::object>(tensors["ubx_profile"]);
+            ubx_profile = tensor(value, {int64_t(cores), int64_t(UbxCombineProfile::kWords)}, "int64");
+            if (value.attr("device").attr("type").cast<std::string>() != "npu" ||
+                value.attr("device").attr("index").cast<int>() != device)
+                throw std::invalid_argument("UBX stage profile must be on the current NPU");
+            if (reinterpret_cast<uintptr_t>(ubx_profile) % 512U != 0U)
+                throw std::invalid_argument("UBX stage profile requires 512-byte alignment");
+        }
         session.workspace();
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
         if (session.ll_rdma()) {
-            deep_ep::launch_combine_put(reinterpret_cast<void*>(stream_address), cores, session.world(), b, ub_bytes, h,
-                                        k, e, dtype == "bfloat16", put_plan, args.commArgs, args.expertOut,
-                                        args.destinationIndex, args.sendCounts, args.expertScales, args.tokenType,
-                                        args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData, pitch,
-                                        lengths);
+            deep_ep::launch_combine_put(
+                reinterpret_cast<void*>(stream_address), cores, session.world(), b, ub_bytes, h, k, e,
+                dtype == "bfloat16", put_plan, args.commArgs, args.expertOut, args.destinationIndex, args.sendCounts, args.expertScales,
+                args.tokenType, args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData, pitch, lengths,
+                ubx_profile);
         } else {
             combine_server_dedup_kernel_do(reinterpret_cast<void*>(stream_address), &args);
         }

@@ -18,7 +18,12 @@ namespace deep_ep {
 constexpr int kNumUbAlignmentBytes = 32;
 constexpr uint32_t kNumRanksPerHost = 16U;
 constexpr uint32_t kNumMaxRanksPerGroup = 16U;
-constexpr __aicore__ __forceinline__ uint32_t LlGroupForWorld(uint32_t world) { return world <= 16U ? 4U : 16U; }
+// EP16 keeps its four-rank return groups.  EP32 has sixteen ranks per host,
+// split into two physical eight-rank groups.  Cross-host same-card pairing is
+// handled separately with kNumRanksPerHost and must not reuse this value.
+constexpr __aicore__ __forceinline__ uint32_t LlGroupForWorld(uint32_t world) {
+    return world <= 16U ? 4U : (world == 32U ? 8U : 16U);
+}
 constexpr __aicore__ __forceinline__ uint8_t LlTilingKeyForWorld(uint32_t world) { return uint8_t(LlGroupForWorld(world)); }
 constexpr __aicore__ __forceinline__ bool LlTilingKeyValid(uint32_t world, uint8_t key) { return key == LlTilingKeyForWorld(world); }
 constexpr __aicore__ __forceinline__ bool LlSameHost(uint32_t rank, uint32_t peer, uint32_t ranksPerHost = kNumRanksPerHost) {

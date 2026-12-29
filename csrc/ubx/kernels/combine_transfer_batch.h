@@ -99,6 +99,20 @@ public:
 
         Submit(peer, offset, dst);
     }
+    __aicore__ inline void EnqueueBytes(uint32_t peer, uint64_t offset, AscendC::LocalTensor<uint8_t> packet,
+                                        uint32_t bytes)
+    {
+        const uint32_t saved = bytes_;
+        bytes_ = bytes;
+        Enqueue(peer, offset, packet);
+        bytes_ = saved;
+    }
+    // Relay forwards already-resident symmetric-heap packets directly to the
+    // peer NIC, avoiding a UB staging round trip.
+    __aicore__ inline void EnqueueGm(uint32_t peer, uint64_t offset, GM_ADDR src)
+    {
+        Submit(peer, offset, src);
+    }
 
     __aicore__ inline void Flush()
     {

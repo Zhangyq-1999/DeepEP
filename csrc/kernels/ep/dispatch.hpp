@@ -102,7 +102,9 @@ static void launch_dispatch(void* x, void* expert_ids, void* expert_scales, void
     EP_HOST_ASSERT(num_ranks > 0 && num_ranks_per_group > 0 && num_ub_bytes > 0);
     EP_HOST_ASSERT((x != nullptr || num_tokens == 0) && peer_ptrs != nullptr);
 
-    // Shape specialization selects FP8 or shared INT8 on the same Group4 path.
+    // Shape specialization selects plain BF16, prequantized FP8, or shared
+    // Smooth INT8 in the generic EP path.  EP16 still selects its dedicated
+    // implementation below when the RDMA topology is active.
     const std::string shape =
         std::format("{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}", num_ranks, num_max_tokens_per_rank,
                     num_hidden_bytes, num_topk, num_experts, num_vec_cores, num_ub_bytes, num_ranks_per_group,
