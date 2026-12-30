@@ -1,0 +1,74 @@
+{
+  "origin": {
+    "run_root": "/var/tmp/ep32-grid-lock.3799bc68-0900",
+    "operator_commit": "3799bc683c5c2c8f4864a3f8d6d805d5f4c2716b",
+    "runner_commit": "21b355e3d6b4aeecf83d6e5d903589c70b6cfd02",
+    "package_sha256": "7d841db4c8ec2e91202ab3fd58d6c1f279d866ccc24ae44cca28cabf93f7e1fb",
+    "architecture": "ascend950"
+  },
+  "source": {
+    "relative_origin": "opp/packages/vendors/ep32_roce_transformer/op_impl/ai_core/tbe/ep32_roce_transformer_impl/ascendc/moe_distribute_combine_v2",
+    "files": {
+      "op_kernel/moe_distribute_combine_tiling.h": {
+        "status": "copied from grid-lock source tree",
+        "sha256": "247c3d6a3e03a195125436bd706f32ae8fd8dfc31e68785ff45ceefec1467477",
+        "bytes": 2709
+      },
+      "op_kernel/moe_distribute_combine_v2_quant.h": {
+        "status": "copied from grid-lock source tree",
+        "sha256": "303fb655acfbfe802ee40cebab17abb661227a2b2a0a3882b93a34650ffc59bc",
+        "bytes": 24649
+      },
+      "op_kernel/moe_distribute_combine_v2_tiling.h": {
+        "status": "copied from grid-lock source tree",
+        "sha256": "21a9e95b06430ea3c31726c73e11fa09b2ecff27cb039f6314248ffe4c2070ac",
+        "bytes": 2610
+      },
+      "op_kernel/moe_distribute_combine_v2_tiling_key_decl.h": {
+        "status": "copied from grid-lock source tree",
+        "sha256": "0f4d56934d718bafa727630a38169969e6fc2b91edd841fbf9fc1f323fd5fbd5",
+        "bytes": 2277
+      },
+      "op_kernel/arch35/moe_distribute_combine_v2_a5_mte.h": {
+        "sha256": "71c45e3ec2e8740fde3d5a15fdf1677c54394bdc968cffb1e2c3b81de71f4ff8",
+        "bytes": 111397
+      },
+      "op_kernel/arch35/moe_distribute_combine_v2_a5_roce.h": {
+        "sha256": "fa5d28fb7508199c9af4a6ce2392b121a1937a870a30d3f1c02fefb600681bc5",
+        "bytes": 239853
+      },
+      "op_kernel/arch35/moe_distribute_combine_v2_apt.cpp": {
+        "sha256": "1eb836a24fd3c78529a89a6dbd360ac5e5edff717d98e85f701d1851287dce4a",
+        "bytes": 3045
+      },
+      "op_kernel/arch35/moe_distribute_combine_v2_apt_tiling_key.h": {
+        "sha256": "752fb5c53d1c6c4e480d3beb07f0f53ac4d0acd5458c99b778e03d3f0005db19",
+        "bytes": 1793
+      }
+    }
+  },
+  "objects": {
+    "artifacts/ascend950/MoeDistributeCombineV3_090eba9efbc5e6c9ae9a0845882bf195.o": {
+      "relative_origin": "opp/packages/vendors/ep32_roce_transformer/op_impl/ai_core/tbe/kernel/ascend950/moe_distribute_combine_v3_apt/MoeDistributeCombineV3_090eba9efbc5e6c9ae9a0845882bf195.o",
+      "sha256": "07e20aac3ca496c547cef611c15b06f71d662b1be88c3b0b3087c13e91ef089c",
+      "bytes": 722960,
+      "mapped_bs": [
+        1,
+        32,
+        512
+      ]
+    }
+  },
+  "profiling_reference": {
+    "h4096_e640_bs512_balanced": {
+      "combine_mean_us": 204.679,
+      "combine_rank_max_mean_us": 215.085,
+      "precision_acceptance": "NOT_EVALUATED"
+    },
+    "h4096_e640_bs512_trace": {
+      "combine_mean_us": 223.787,
+      "combine_rank_max_mean_us": 272.87,
+      "precision_acceptance": "NOT_EVALUATED"
+    }
+  }
+}
