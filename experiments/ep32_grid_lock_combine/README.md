@@ -12,6 +12,12 @@ This directory records the Combine implementation and the precompiled Ascend 950
 
 The source tree under `source/moe_distribute_combine_v2` preserves the relative Combine tiling and arch35 files used by the run. The `.o` file is kept separately under `artifacts/ascend950`.
 
+## Path identity
+
+The checked-in Combine entry is the MTE path. `op_kernel/moe_distribute_combine_v2_apt.cpp` includes `moe_distribute_combine_v2_a5_mte.h` and instantiates `MoeDistributeCombineV2A5Mte` for `TILINGKEY_TPL_MTE`. It does not instantiate `moe_distribute_combine_v2_a5_roce.h`.
+
+The copied `a5_roce.h` is retained as source context from the run directory. The precompiled Combine object and timing records in this artifact therefore represent the MTE/UBMEM `LocalWindowCopy` path. They are not a RoCE/UDMA Combine performance result and should not be compared directly with an r52 RoCE Combine run.
+
 ## Shape coverage
 
 Compile metadata in the run directory maps the same object to the following EP32 cases.

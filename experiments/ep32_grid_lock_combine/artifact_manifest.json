@@ -47,6 +47,13 @@
       }
     }
   },
+  "path_identity": {
+    "combine_entry": "moe_distribute_combine_v2_apt.cpp",
+    "selected_kernel": "MoeDistributeCombineV2A5Mte",
+    "selected_transport": "MTE/UBMEM LocalWindowCopy",
+    "roce_header_status": "copied as source context only; not instantiated by the checked-in entry",
+    "object_interpretation": "The included Combine .o and profiling records are MTE/UBMEM references, not RoCE/UDMA Combine results"
+  },
   "objects": {
     "artifacts/ascend950/MoeDistributeCombineV3_090eba9efbc5e6c9ae9a0845882bf195.o": {
       "relative_origin": "opp/packages/vendors/ep32_roce_transformer/op_impl/ai_core/tbe/kernel/ascend950/moe_distribute_combine_v3_apt/MoeDistributeCombineV3_090eba9efbc5e6c9ae9a0845882bf195.o",
