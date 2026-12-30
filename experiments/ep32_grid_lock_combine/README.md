@@ -29,3 +29,9 @@ For H4096/E640 BS512, the grid summary reports Combine C mean 204.679 us and ran
 ## Artifact verification
 
 See `artifact_manifest.json` for SHA256 values and the exact source paths from the run directory.
+
+## Dispatch and profiling
+
+The same grid-lock source snapshot and Ascend 950 object for Dispatch are included under `source/moe_distribute_dispatch_v2` and `artifacts/ascend950`.
+
+Compact profiling extracts for BS1, BS32, and BS512 are under `profiling`. They include both balanced and trace summaries, rank00 operator statistics, and task timing CSV files for Dispatch and Combine.

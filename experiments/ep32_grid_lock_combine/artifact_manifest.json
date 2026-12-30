@@ -57,6 +57,16 @@
         32,
         512
       ]
+    },
+    "artifacts/ascend950/MoeDistributeDispatchV3_e2cb8ae4b7b30b0989e45e25134db3fd.o": {
+      "relative_origin": "opp/packages/vendors/ep32_roce_transformer/op_impl/ai_core/tbe/kernel/ascend950/moe_distribute_dispatch_v3_apt/MoeDistributeDispatchV3_e2cb8ae4b7b30b0989e45e25134db3fd.o",
+      "sha256": "22ad3787981722e35213e486254cb135728877f0dbb053d30df49cd589c95a0c",
+      "bytes": 2309480,
+      "mapped_bs": [
+        1,
+        32,
+        512
+      ]
     }
   },
   "profiling_reference": {
@@ -70,5 +80,106 @@
       "combine_rank_max_mean_us": 272.87,
       "precision_acceptance": "NOT_EVALUATED"
     }
+  },
+  "dispatch_source": {
+    "relative_origin": "opp/packages/vendors/ep32_roce_transformer/op_impl/ai_core/tbe/ep32_roce_transformer_impl/ascendc/moe_distribute_dispatch_v2",
+    "files": {
+      "op_kernel/arch35/moe_distribute_dispatch_v2_a5_full_mesh.h": {
+        "sha256": "85c3036540b91074581fca9e46844ecaa664410eeba7cf1af4305a3484590d5d",
+        "bytes": 175972,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/arch35/moe_distribute_dispatch_v2_a5_roce.h": {
+        "sha256": "1b75487e9aaeb29950c213798c939364e75579c541692678a8de21c7ecdddd2f",
+        "bytes": 215727,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/arch35/moe_distribute_dispatch_v2_apt.cpp": {
+        "sha256": "4039cdc96fd2463160b5e746d1ff795cd4314564f423311d94053677a686dc89",
+        "bytes": 6046,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/arch35/moe_distribute_dispatch_v2_apt_tiling_key.h": {
+        "sha256": "0b85a3f3522ef8e2542bc1faaacdb50ef8e0e0776c2ec57981eeeec869f3d068",
+        "bytes": 3861,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/check_winsize.h": {
+        "sha256": "99dee28a609718cd87f417b86d872acdda4c75d5eea1bca2e3bd13af8897c87e",
+        "bytes": 1791,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/hccl_context_holder.h": {
+        "sha256": "63fbae0200e60632a2f1b7d400812d88412fca8ea5869f9c5cf9e52ab0a75598",
+        "bytes": 2724,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/mc2_moe_context_holder.h": {
+        "sha256": "6da4bd54a77533026ba843a16fe1485f9145fd14bb304c91b4873163422d0336",
+        "bytes": 3527,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/moe_distribute_dispatch_tiling.h": {
+        "sha256": "0d097345f56ae12d948db668882db72de0f12f4f19793f3fa457f715bee7b16f",
+        "bytes": 3513,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/moe_distribute_dispatch_v2.h": {
+        "sha256": "0a8498eca07374a577a081750b49e39b359228fb04f22487d6da1bb141b0c088",
+        "bytes": 98304,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/moe_distribute_dispatch_v2_common.h": {
+        "sha256": "d5eac5834e173bfeb6310e81e4d8b0394b5045ecc45c8f38bac314c13df5cf7b",
+        "bytes": 7077,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/moe_distribute_dispatch_v2_quant.h": {
+        "sha256": "4711193a0f4c23bcf2988f936fe943c9476a82ff993c7afee21c99bf55235d90",
+        "bytes": 25830,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/moe_distribute_dispatch_v2_tiling.h": {
+        "sha256": "e6415bec79773b2df50f47832cd615b26b12a221ad1b57005ce0a40303f408d8",
+        "bytes": 3122,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/moe_distribute_dispatch_v2_tiling_key_decl.h": {
+        "sha256": "829b936b579dad63fbc23b5a92c694155c68d11a735f8a47efba7202701cdb77",
+        "bytes": 2701,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/moe_distribute_elastic.h": {
+        "sha256": "5526579e7fef20ce153407d7b39916cbaaa06f1d6e6e30e06e47099f226c1e2a",
+        "bytes": 3291,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/moe_distribute_v2_base.h": {
+        "sha256": "d4fc639190a174afff9662e642800a2a919cc4af7a1b9766bab632215d654b2d",
+        "bytes": 10750,
+        "status": "copied from grid-lock source tree"
+      },
+      "op_kernel/moe_distribute_v2_constant.h": {
+        "sha256": "a029d8deb59cc6b76b4c8a19efcb4c95ffec4d66f0ca9604dcb970d31e2b49aa",
+        "bytes": 5824,
+        "status": "copied from grid-lock source tree"
+      }
+    }
+  },
+  "profiling_extracts": {
+    "scope": "H4096/E640, BS1/BS32/BS512, balanced and trace",
+    "paths": [
+      "profiling/small/grid-node0.json.gz",
+      "profiling/small/bs1",
+      "profiling/small/bs32",
+      "profiling/large/grid-node0.json.gz",
+      "profiling/large/bs512"
+    ],
+    "excluded": [
+      "raw cache dumps",
+      "profiler databases",
+      "device binary traces",
+      "multi-gigabyte temporary directories"
+    ]
   }
 }
