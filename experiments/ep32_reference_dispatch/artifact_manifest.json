@@ -1,0 +1,70 @@
+{
+  "origin": {
+    "source_archive": "/data01/tiger/ep32-pr2-20261229-134025/ops-source-tar-91febcf8/src.tar.gz",
+    "performance_record": "/data01/tiger/ep32-pr2-20261229-134025/records/i03",
+    "shape": "H4096/E640, EP32, Dispatch",
+    "transport_entry": "moe_distribute_dispatch_v2_apt.cpp"
+  },
+  "object": {
+    "file": "artifacts/ascend950/MoeDistributeDispatchV3_e2cb8ae4b7b30b0989e45e25134db3fd.o",
+    "sha256": "22ad3787981722e35213e486254cb135728877f0dbb053d30df49cd589c95a0c",
+    "bytes": 2309480,
+    "provenance": "same Dispatch object previously captured from the grid-lock Ascend 950 run"
+  },
+  "performance": [
+    {
+      "bs": 128,
+      "hidden": 4096,
+      "experts": 640,
+      "quant_mode": 2,
+      "smooth": "matrix",
+      "enable_pre_reduce": true,
+      "pairs": 100,
+      "warmup": 1,
+      "mean_us": 63.789136875,
+      "rank_max_mean_us": 67.36724,
+      "median_us": 63.703,
+      "p95_us": 66.545,
+      "p99_us": 68.102,
+      "precision_checks": 32,
+      "clock": "PASS_CONDITIONAL",
+      "sha256": "093678de1d0825c6b8fe8001507c417585c58aeacc57429ee2c0a7654784a055"
+    },
+    {
+      "bs": 32,
+      "hidden": 4096,
+      "experts": 640,
+      "quant_mode": 2,
+      "smooth": "matrix",
+      "enable_pre_reduce": true,
+      "pairs": 100,
+      "warmup": 1,
+      "mean_us": 39.874746875,
+      "rank_max_mean_us": 42.60486,
+      "median_us": 37.1755,
+      "p95_us": 53.432,
+      "p99_us": 54.41,
+      "precision_checks": 32,
+      "clock": "PASS_CONDITIONAL",
+      "sha256": "354d230e35beb11bd8e2ec83aa01c0ea096a5cff2959e329d07cf63381f8a61e"
+    },
+    {
+      "bs": 64,
+      "hidden": 4096,
+      "experts": 640,
+      "quant_mode": 2,
+      "smooth": "matrix",
+      "enable_pre_reduce": true,
+      "pairs": 100,
+      "warmup": 1,
+      "mean_us": 46.65492875,
+      "rank_max_mean_us": 49.4405,
+      "median_us": 44.855000000000004,
+      "p95_us": 55.14,
+      "p99_us": 56.971,
+      "precision_checks": 32,
+      "clock": "PASS_CONDITIONAL",
+      "sha256": "b6f4846c108b2884c21a1a5f1d990933fa7b6340f4d593f83636141c65f25c41"
+    }
+  ]
+}
